@@ -765,7 +765,8 @@ def print_batch(printer_name, items, on_event, stop_flag=None, verify_seconds=0)
                               "sheet": label, "copies": copies, "orientation": mode})
                     try:
                         base_ids = {j["id"] for j in _jobs_on(printer_name)} if verify_seconds else set()
-                        note = doc_print.print_word(writer, path, copies, mode, item.get("blank_pages"), printer_name)
+                        note = doc_print.print_word(writer, path, copies, mode, item.get("blank_pages"), printer_name,
+                                       page_copies=item.get("page_copies"))
                         state = "ok"
                         if verify_seconds:
                             hide_print_dialogs()
@@ -810,7 +811,8 @@ def print_batch(printer_name, items, on_event, stop_flag=None, verify_seconds=0)
                               "sheet": label, "copies": copies, "orientation": mode})
                     try:
                         base_ids = {j["id"] for j in _jobs_on(printer_name)} if verify_seconds else set()
-                        note = doc_print.print_pdf(path, copies, mode, printer_name, blank_pages=item.get("blank_pages"))
+                        note = doc_print.print_pdf(path, copies, mode, printer_name, blank_pages=item.get("blank_pages"),
+                                      page_copies=item.get("page_copies"))
                         state = "ok"
                         if verify_seconds:
                             state, wnote = wait_spool_done(

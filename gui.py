@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton, QComboBox, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QFileDialog, QListWidget, QListWidgetItem, QAbstractItemView, QTextEdit,
     QFrame, QSizePolicy, QCheckBox, QSplitter, QStyledItemDelegate, QStyle,
-    QGraphicsDropShadowEffect, QSizeGrip,
+    QGraphicsDropShadowEffect, QSizeGrip, QDialog, QScrollArea,
 )
 
 import doc_print
@@ -294,6 +294,116 @@ class GlassStepper(QFrame):
         self._value = v
         self.label.setText(str(v))
         self.valueChanged.emit(v)
+
+
+class PageCopiesDialog(QDialog):
+    """分页份数：给一份 Word / PDF 的每一页单独设份数（如第 1 页 2 份，其余 1 份）"""
+
+    def __init__(self, parent, title, pages, blank_pages, base, overrides):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(QSS)
+        self.pages = list(pages or [])
+        self.blanks = set(int(p) for p in (blank_pages or []))
+        self.base = max(1, int(base))
+        self.steppers = {}
+        self._drag = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = GlassCard()
+        outer.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        t = QLabel(title)
+        t.setObjectName("title")
+        head.addWidget(t)
+        head.addStretch(1)
+        close_btn = WinButton("✕", close=True)
+        close_btn.clicked.connect(self.accept)
+        head.addWidget(close_btn)
+        lay.addLayout(head)
+
+        hint = QLabel("每一页可以单独设份数；空白页不会打印。不设的页按右侧「份数」列的 %d 份打。" % self.base)
+        hint.setObjectName("sub")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        scroll.setMinimumHeight(min(340, 30 + 30 * max(1, len(self.pages))))
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(0, 0, 6, 0)
+        v.setSpacing(4)
+        for no in self.pages:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            if no in self.blanks:
+                lab = QLabel("第 %d 页　空白页，不打印" % no)
+                lab.setStyleSheet("color:#a49fb8;")
+                row.addWidget(lab, 1)
+            else:
+                lab = QLabel("第 %d 页" % no)
+                row.addWidget(lab, 1)
+                spin = GlassStepper(int(overrides.get(no, self.base)))
+                spin.setFixedWidth(78)
+                self.steppers[no] = spin
+                row.addWidget(spin, 0, Qt.AlignRight)
+            v.addLayout(row)
+        v.addStretch(1)
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+
+        foot = QHBoxLayout()
+        b1 = QPushButton("全部按 %d 份" % self.base)
+        b1.setObjectName("ghost")
+        b1.clicked.connect(lambda: [s.setValue(self.base) for s in self.steppers.values()])
+        foot.addWidget(b1)
+        if self.base != 1:
+            b2 = QPushButton("全部 1 份")
+            b2.setObjectName("ghost")
+            b2.clicked.connect(lambda: [s.setValue(1) for s in self.steppers.values()])
+            foot.addWidget(b2)
+        foot.addStretch(1)
+        ok = QPushButton("确定")
+        ok.setObjectName("primary")
+        ok.setMinimumWidth(96)
+        ok.clicked.connect(self.accept)
+        foot.addWidget(ok)
+        lay.addLayout(foot)
+
+        self.setMinimumWidth(420)
+
+    def result_pages(self):
+        """返回 {页码: 份数}，只保留与基础份数不同的页"""
+        out = {}
+        for no, spin in self.steppers.items():
+            v = int(spin.value())
+            if v != self.base:
+                out[no] = v
+        return out
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
 
 
 class TitleBar(QFrame):
@@ -688,20 +798,20 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("muted")
         v2.addLayout(h2)
 
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["打印", "文件", "内容", "页数", "状态", "份数", "方向"])
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["打印", "文件", "内容", "页数", "状态", "份数", "方向", "分页"])
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.setShowGrid(False)
         self.table.setIconSize(QSize(14, 14))
         hdr = self.table.horizontalHeader()
-        for i in (0, 3, 4, 5, 6):
+        for i in (0, 3, 4, 5, 6, 7):
             hdr.setSectionResizeMode(i, QHeaderView.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.Interactive)
         hdr.setSectionResizeMode(2, QHeaderView.Stretch)
         hdr.setDefaultAlignment(Qt.AlignCenter)
-        for c in (0, 3, 4, 5, 6):
+        for c in (0, 3, 4, 5, 6, 7):
             it = self.table.horizontalHeaderItem(c)
             if it is not None:
                 it.setTextAlignment(Qt.AlignCenter)
@@ -711,6 +821,7 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(4, 150)
         self.table.setColumnWidth(5, 74)
         self.table.setColumnWidth(6, 116)
+        self.table.setColumnWidth(7, 84)
         self.table.itemChanged.connect(self._on_item_changed)
         v2.addWidget(self.table, 1)
 
@@ -912,7 +1023,8 @@ class MainWindow(QMainWindow):
                 continue
             self.seq += 1
             rec = {"id": "f%d" % self.seq, "name": os.path.basename(p), "path": p,
-                   "kind": kind, "sheets": [], "inspected": False, "error": None}
+                   "kind": kind, "sheets": [], "inspected": False, "error": None,
+                   "blank_pages": [], "page_copies": {}}
             self.files.append(rec)
             new_ids.append(rec["id"])
         self._refresh_file_list()
@@ -1099,12 +1211,24 @@ class MainWindow(QMainWindow):
             content_item.setToolTip(s.get("note") or "")
             self.table.setItem(i, 2, content_item)
             pages = s["pages"]
+            per = f.get("page_copies") or {}
             if pages is not None and blanks and f.get("kind") in ("word", "pdf"):
                 real = max(0, int(pages) - len(blanks))
                 pages = "%d→%d" % (pages, real)
+            if pages is not None and per and f.get("kind") in ("word", "pdf"):
+                blankset = set(int(p) for p in blanks)
+                base_c = int(st.get("copies", 1))
+                sent = sum(int(per.get(p, base_c))
+                           for p in range(1, int(s["pages"]) + 1) if p not in blankset)
+                pages = "%d→%d" % (s["pages"], sent)
+                pages_tip = "共 %d 页，按分页份数实际送 %d 张" % (s["pages"], sent)
+            else:
+                pages_tip = ""
             pages = "—" if pages is None else str(pages)
             pages_item = QTableWidgetItem(pages)
             pages_item.setTextAlignment(Qt.AlignCenter)
+            if pages_tip:
+                pages_item.setToolTip(pages_tip)
             self.table.setItem(i, 3, pages_item)
             self.table.setItem(i, 4, QTableWidgetItem(""))
             spin = GlassStepper(int(st["copies"]))
@@ -1121,6 +1245,24 @@ class MainWindow(QMainWindow):
             combo.currentIndexChanged.connect(
                 lambda _i, r=i, c=combo: self._set_cell(r, "orient", c.currentData()))
             self.table.setCellWidget(i, 6, combo)
+            if f.get("kind") in ("word", "pdf") and s["pages"]:
+                per = f.get("page_copies") or {}
+                label = "分页设置" if not per else "%d 页单独" % len(per)
+                if per:
+                    first = min(per)
+                    label = "第%d页×%d" % (first, per[first]) if len(per) == 1 else "%d 页单独" % len(per)
+                btn = QPushButton(label)
+                btn.setObjectName("ghost")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setFixedHeight(22)
+                btn.setToolTip("给这份文件的每一页单独设份数（如第 1 页 2 份，其余 1 份）")
+                btn.clicked.connect(lambda _=False, ff=f, ss=s: self._edit_page_copies(ff, ss))
+                self.table.setCellWidget(i, 7, btn)
+            else:
+                ti = QTableWidgetItem("—")
+                ti.setTextAlignment(Qt.AlignCenter)
+                ti.setForeground(QColor("#b3aec4"))
+                self.table.setItem(i, 7, ti)
             if key not in self.print_state:
                 self.print_state[key] = ("待打印", "")
             self._paint_status(i, key)
@@ -1193,6 +1335,26 @@ class MainWindow(QMainWindow):
                     st["orient"] = value
         self._rebuild_table()
 
+    def _edit_page_copies(self, f, s):
+        """打开分页份数窗口：第 1 页 2 份、其余 1 份这种需求在这里设"""
+        total = int(s["pages"] or 0)
+        if total <= 0:
+            return
+        st = self.settings.get(f["id"], {}).get(s["name"], {})
+        base = int(st.get("copies", 1))
+        overrides = f.get("page_copies") or {}
+        dlg = PageCopiesDialog(self, "分页份数 · %s" % f["name"],
+                               range(1, total + 1), f.get("blank_pages") or [], base, overrides)
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        if dlg.exec() == QDialog.Accepted:
+            f["page_copies"] = dlg.result_pages()
+            self._rebuild_table()
+            self._refresh_file_list()
+            self._update_summary()
+
+    def _page_copies_of(self, f):
+        return f.get("page_copies") or {}
+
     def _toggle_all(self, on):
         for fid, sheets in self.settings.items():
             for st in sheets.values():
@@ -1220,6 +1382,25 @@ class MainWindow(QMainWindow):
                     st = self.settings.get(f["id"], {}).get(s["name"])
                     if st and st["print"]:
                         pages -= min(len(f["blank_pages"]), s["pages"] or 0) * st["copies"]
+        # 分页份数：把每页按各自份数重算（覆盖上面的平均算法）
+        for f in self.files:
+            per = f.get("page_copies") or {}
+            if not per:
+                continue
+            for s in f["sheets"]:
+                st = self.settings.get(f["id"], {}).get(s["name"])
+                if not st or not st["print"] or not s["pages"]:
+                    continue
+                base = st["copies"]
+                blanks = set(f.get("blank_pages") or ())
+                total = 0
+                for p in range(1, int(s["pages"]) + 1):
+                    if p in blanks:
+                        continue
+                    total += int(per.get(p, base))
+                real_pages = max(0, int(s["pages"]) - len(
+                    [p for p in blanks if 1 <= int(p) <= int(s["pages"])]))
+                pages += total - real_pages * base
         self.stat_line.setText("已选 %d · 份数 %d · 页数 %s" % (
             sheets, copies, pages if pages else "—"))
 
@@ -1236,6 +1417,7 @@ class MainWindow(QMainWindow):
                 "kind": f.get("kind", "excel"),
                 "fid": f["id"],
                 "blank_pages": f.get("blank_pages") or [],
+                "page_copies": f.get("page_copies") or {},
                 "sheets": [{"name": s["name"],
                             "copies": self.settings[f["id"]][s["name"]]["copies"],
                             "orientation": self.settings[f["id"]][s["name"]]["orient"]}

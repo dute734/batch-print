@@ -243,13 +243,15 @@ def inspect_word(session, path):
     return data
 
 
-def print_word(session, path, copies, orient, blank_pages=None, printer_name=None):
+def print_word(session, path, copies, orient, blank_pages=None, printer_name=None,
+               page_copies=None):
     """打印整篇 Word；返回说明文字
 
     注意：WPS 文字的 PrintOut(Copies=n) 参数不可靠（实测只出 1 份），
     所以这里统一按「每次 1 份、循环 n 次」提交，和表格的份数处理保持一致。
     blank_pages 里的页码不打印：WPS 文字实测不认 PageRanges / From-To，
     所以有空白页时先导出成临时 PDF，再按 PDF 的页面逐页送打印机（真跳页）。
+    page_copies 是分页份数（如 {1: 2}），有它就一律走 PDF 通道，否则打不出差异。
     """
     import time
     from wps_print import hide_print_dialogs
@@ -257,6 +259,13 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
     n = max(1, int(copies))
     doc = None
     blanks = list(blank_pages or [])
+    per = {}
+    for k, v in (page_copies or {}).items():
+        try:
+            per[int(k)] = max(0, int(v))
+        except Exception:
+            pass
+    custom = any(v != n for v in per.values())
     total = 0
     try:
         doc = session.open(path)
@@ -268,8 +277,8 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
             total = int(doc.ComputeStatistics(WD_STAT_PAGES))
         except Exception:
             total = 0
-        if blanks and total and printer_name:
-            # 转成 PDF，逐页渲染，空白页直接不送 → 这是唯一可靠的跳页办法
+        if (blanks or custom) and total and printer_name:
+            # 转成 PDF，逐页渲染，空白页不送、各页按各自份数送 → 唯一可靠的办法
             import tempfile
             fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bp_w_")
             os.close(fd)
@@ -291,7 +300,8 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
                 except Exception:
                     pass
                 doc = None
-                return print_pdf(tmp, n, orient, printer_name, blank_pages=blanks)
+                return print_pdf(tmp, n, orient, printer_name, blank_pages=blanks,
+                                 page_copies=per)
             finally:
                 try:
                     os.remove(tmp)
@@ -464,14 +474,25 @@ def _make_dc(printer_name, landscape):
     return win32ui.CreateDCFromHandle(hdc)
 
 
-def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_pages=None):
+def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_pages=None,
+              page_copies=None):
     """打印 PDF；orient: keep / landscape / portrait / fitwidth；返回说明文字
 
     blank_pages 里的页码（1 起）会被跳过，不送打印。
+    page_copies 是「某页单独打几份」的字典，如 {1: 2} 表示第 1 页打 2 份，
+    没写到的页按 copies 打。实现上按「轮次」提交：第 1 轮打所有页，第 2 轮只打
+    要 2 份的那几页……这样每页张数对得上，也不会把整份文件重复打。
     """
     from PIL import ImageWin
     import win32con
 
+    base = max(1, int(copies))
+    per = {}
+    for k, v in (page_copies or {}).items():
+        try:
+            per[int(k)] = max(0, int(v))
+        except Exception:
+            pass
     doc = _PdfDoc(path)
     try:
         if not doc.page_count:
@@ -480,6 +501,11 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
         keep = [i for i in range(doc.page_count) if (i + 1) not in skip]
         if not keep:
             raise RuntimeError("整份 PDF 都是空白页，已跳过")
+
+        def copies_of(page_no):
+            return per.get(page_no, base)
+
+        rounds = max([copies_of(i + 1) for i in keep] + [1])
         w0, h0 = doc.page_size(0)
         base_landscape = w0 > h0
         if orient == "landscape":
@@ -488,14 +514,17 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
             landscape = False
         else:
             landscape = base_landscape
-        for _c in range(max(1, int(copies))):
+        for _c in range(rounds):
+            this_round = [i for i in keep if copies_of(i + 1) > _c]
+            if not this_round:
+                continue
             dc = _make_dc(printer_name, landscape)
             try:
                 pw = dc.GetDeviceCaps(win32con.HORZRES)
                 ph = dc.GetDeviceCaps(win32con.VERTRES)
                 dc.StartDoc("批量打印 - %s" % os.path.basename(path))
                 try:
-                    for i in keep:
+                    for i in this_round:
                         img = doc.render(i, dpi)
                         pw_pt, ph_pt = doc.page_size(i)
                         page_landscape = pw_pt > ph_pt
@@ -529,7 +558,17 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
                     dc.EndDoc()
             finally:
                 dc.DeleteDC()
-        note = "已发送 %d 份（%d 页）" % (max(1, int(copies)), len(keep))
+        total_sheets = sum(copies_of(i + 1) for i in keep)
+        if total_sheets == len(keep) * base:
+            note = "已发送 %d 份（%d 页）" % (base, len(keep))
+        else:
+            diff = [p for p in sorted(per) if per[p] != base and p not in skip]
+            note = "已发送 %d 张（共 %d 页，按分页份数）" % (total_sheets, len(keep))
+            if diff:
+                note = "已发送 %d 张（%s，其余 %d 份）" % (
+                    total_sheets,
+                    "、".join("第%d页×%d" % (p, per[p]) for p in diff[:4]) + ("…" if len(diff) > 4 else ""),
+                    base)
         if skip:
             note += "，跳过 %d 页空白" % len(skip)
         return note
