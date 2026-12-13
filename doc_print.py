@@ -505,7 +505,7 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
         def copies_of(page_no):
             return per.get(page_no, base)
 
-        rounds = max([copies_of(i + 1) for i in keep] + [1])
+        custom = any(copies_of(i + 1) != base for i in keep)
         w0, h0 = doc.page_size(0)
         base_landscape = w0 > h0
         if orient == "landscape":
@@ -514,8 +514,13 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
             landscape = False
         else:
             landscape = base_landscape
-        for _c in range(rounds):
-            this_round = [i for i in keep if copies_of(i + 1) > _c]
+        if custom:
+            # 分页份数：严格按页序展开，同一页的份数连着打完再打下一页
+            # 例：第 1 页 2 份、其余 1 份 → 1,1,2,3…（而不是 1,2,3 再补一张 1）
+            batches = [[i for i in keep for _n in range(copies_of(i + 1))]]
+        else:
+            batches = [list(keep) for _c in range(base)]
+        for this_round in batches:
             if not this_round:
                 continue
             dc = _make_dc(printer_name, landscape)
