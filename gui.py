@@ -91,13 +91,29 @@ QPushButton#primary:pressed {
         stop:0 #f0a4c4, stop:0.5 #a891e8, stop:1 #7bbde8);
     padding-top: 12px; padding-bottom: 8px;
 }
-QPushButton#winBtn {
-    background: transparent; border: none; border-radius: 9px;
-    color: #8b87a3; font-size: 13px; padding: 0px; min-width: 28px; max-width: 28px;
-    min-height: 26px; max-height: 26px;
+QPushButton#winBtn, QPushButton#winClose {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #ffffff, stop:1 #f1ecfa);
+    border: 1px solid rgba(255,255,255,0.98);
+    border-bottom: 2px solid rgba(190,176,225,0.8);
+    border-radius: 9px;
+    color: #7d7897; font-size: 13px; padding: 0px;
+    min-width: 28px; max-width: 28px; min-height: 26px; max-height: 26px;
 }
-QPushButton#winBtn:hover { background: rgba(255,255,255,0.75); color: #3a3550; }
-QPushButton#winClose:hover { background: rgba(255,120,140,0.85); color: white; }
+QPushButton#winBtn:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #f5f0ff);
+    border-bottom: 2px solid rgba(172,146,236,0.95); color: #3a3550;
+}
+QPushButton#winBtn:pressed, QPushButton#winClose:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ece4fb, stop:1 #f7f2ff);
+    border-top: 1px solid rgba(190,176,225,0.9);
+    border-bottom: 1px solid rgba(255,255,255,0.9);
+    padding: 1px 0 0 0;
+}
+QPushButton#winClose:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff9bb0, stop:1 #f47f96);
+    border-bottom: 2px solid rgba(160,60,82,0.6); color: white;
+}
 
 QComboBox, QSpinBox {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -302,6 +318,7 @@ class PageCopiesDialog(QDialog):
     def __init__(self, parent, title, pages, blank_pages, base, overrides):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setFixedSize(460, 430)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
         self.setStyleSheet(QSS)
@@ -313,15 +330,30 @@ class PageCopiesDialog(QDialog):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = GlassCard()
-        outer.addWidget(card)
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 14, 18, 14)
+        shell = AuroraShell()
+        shell._radius = 20
+        outer.addWidget(shell)
+        shell_lay = QVBoxLayout(shell)
+        shell_lay.setContentsMargins(12, 12, 12, 12)
+        sheet = GlassCard()
+        shell_lay.addWidget(sheet)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        t = QLabel(title)
+        t = QLabel()
         t.setObjectName("title")
+        # 标题按固定宽度省略，文件名再长也不会把弹窗撑宽
+        tf = QFont("Microsoft YaHei UI")
+        tf.setPixelSize(17)
+        tf.setBold(True)
+        tf.setLetterSpacing(QFont.AbsoluteSpacing, 1.0)
+        t.setFont(tf)
+        fm = QFontMetrics(tf)
+        t.setFixedWidth(358)
+        t.setText(fm.elidedText(title, Qt.ElideMiddle, 354))
+        t.setToolTip(title)
         head.addWidget(t)
         head.addStretch(1)
         close_btn = WinButton("✕", close=True)
@@ -338,7 +370,8 @@ class PageCopiesDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        scroll.setMinimumHeight(min(340, 30 + 30 * max(1, len(self.pages))))
+        scroll.setMinimumHeight(120)
+        scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         inner = QWidget()
         inner.setStyleSheet("background: transparent;")
         v = QVBoxLayout(inner)
@@ -380,8 +413,6 @@ class PageCopiesDialog(QDialog):
         ok.clicked.connect(self.accept)
         foot.addWidget(ok)
         lay.addLayout(foot)
-
-        self.setMinimumWidth(420)
 
     def result_pages(self):
         """返回 {页码: 份数}，只保留与基础份数不同的页"""
