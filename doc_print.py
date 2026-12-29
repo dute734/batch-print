@@ -281,8 +281,12 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
             total = int(doc.ComputeStatistics(WD_STAT_PAGES))
         except Exception:
             total = 0
-        if (blanks or custom) and total and printer_name:
-            # 转成 PDF，逐页渲染，空白页不送、各页按各自份数送 → 唯一可靠的办法
+        if printer_name and total:
+            # 统一走「导出 PDF → 逐页渲染 → 分条带 1:1 贴图」：
+            # 1) WPS 文字直接 PrintOut 在横版页面上会偶发整页噪点（主机型驱动扛不住
+            #    WPS 送来的一整张放大的横版页面）；
+            # 2) 也顺带解决空白页不认 PageRanges、分页份数不一致的问题。
+            # 导出失败（极少）才退回 WPS 直接打印。
             import tempfile
             fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bp_w_")
             os.close(fd)
@@ -297,20 +301,21 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
                         exported = True
                     except Exception:
                         exported = False
-                if not exported or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
-                    raise RuntimeError("导出 PDF 失败")
-                try:
-                    doc.Close(0)
-                except Exception:
-                    pass
-                doc = None
-                return print_pdf(tmp, n, orient, printer_name, blank_pages=blanks,
-                                 page_copies=per)
+                if exported and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                    try:
+                        doc.Close(0)
+                    except Exception:
+                        pass
+                    doc = None
+                    return print_pdf(tmp, n, orient, printer_name, blank_pages=blanks,
+                                     page_copies=per)
             finally:
                 try:
                     os.remove(tmp)
                 except Exception:
                     pass
+            if doc is None:
+                doc = session.open(path)
         page_ranges = _pages_range_text(None, blanks, total) if (blanks and total) else ""
         kwargs = {"Background": False}
         if orient == "fitwidth":
