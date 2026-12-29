@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QRect, QPoint, QByteArray
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QRect, QPoint, QByteArray, QEvent
 from PySide6.QtGui import (QColor, QFont, QIcon, QPixmap, QPainter, QLinearGradient,
                            QBrush, QFontMetrics, QPainterPath, QRadialGradient, QPen,
                            QKeySequence, QShortcut)
@@ -22,14 +22,14 @@ from PySide6.QtWidgets import (
     QPushButton, QComboBox, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QFileDialog, QListWidget, QListWidgetItem, QAbstractItemView, QTextEdit,
     QFrame, QSizePolicy, QCheckBox, QSplitter, QStyledItemDelegate, QStyle,
-    QGraphicsDropShadowEffect, QSizeGrip, QDialog, QScrollArea, QGridLayout,
+    QGraphicsDropShadowEffect, QSizeGrip, QDialog, QScrollArea, QGridLayout, QMenu, QLineEdit,
 )
 
 import doc_print
 import wps_print
 
 APP_NAME = "批量打印"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 APP_AUTHOR = "Ima"
 APP_LICENSE = "免费使用 · 禁止商用"
 APP_REPO = "https://github.com/dute734/batch-print"
@@ -231,6 +231,15 @@ QScrollBar::handle:vertical {
 QScrollBar::handle:vertical:hover { background: rgba(150,120,225,0.8); }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0px; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QMenu { background: rgba(255,255,255,0.97); border: 1px solid rgba(170,160,210,0.55); border-radius: 10px; padding: 6px; }
+QMenu::item { padding: 8px 18px; border-radius: 7px; color: #2c2a3a; font-size: 13px; }
+QMenu::item:selected { background: rgba(106,92,214,0.14); color: #2c2a3a; }
+QMenu::separator { height: 1px; background: rgba(170,160,210,0.35); margin: 4px 8px; }
+QListWidget#thumbs { background: transparent; border: none; outline: none; }
+QListWidget#thumbs::item { border: 2px solid transparent; border-radius: 8px; color: #4a4760; font-size: 12px; padding: 4px 0; }
+QListWidget#thumbs::item:hover { background: rgba(106,92,214,0.08); }
+QListWidget#thumbs::item:selected { background: rgba(106,92,214,0.14); border: 2px solid #6a5cd6; color: #2c2a3a; }
+QScrollArea#viewer { background: rgba(255,255,255,0.55); border: 1px solid rgba(255,255,255,0.95); border-radius: 10px; }
 """
 
 
@@ -739,16 +748,59 @@ class PreviewWorker(QThread):
             self.failed.emit(str(e))
 
 
+def _parse_ranges(text, total=None):
+    """解析页码文本「1-3,5,8-」→ 去重后的 1 起页码列表；空串返回 []（调用方按“全部”处理）"""
+    t = (text or "").strip()
+    t = t.replace("，", ",").replace("；", ",").replace(";", ",").replace("、", ",")
+    t = t.replace("—", "-").replace("–", "-").replace("~", "-").replace("到", "-").replace("至", "-")
+    if not t:
+        return []
+    out = []
+    for part in [x.strip() for x in t.split(",") if x.strip()]:
+        if "-" in part:
+            a, b = [x.strip() for x in part.split("-", 1)]
+            if a == "" and b == "":
+                raise ValueError("页码格式不对：「%s」" % part)
+            if a == "":
+                a = 1
+            if b == "":
+                if total is None:
+                    raise ValueError("「%s」要写出结束页码" % part)
+                b = total
+            try:
+                a, b = int(a), int(b)
+            except Exception:
+                raise ValueError("页码格式不对：「%s」" % part)
+            if a > b:
+                a, b = b, a
+            out.extend(range(a, b + 1))
+        else:
+            try:
+                out.append(int(part))
+            except Exception:
+                raise ValueError("页码格式不对：「%s」" % part)
+    if total is not None:
+        bad = [x for x in out if x < 1 or x > total]
+        if bad:
+            raise ValueError("页码超出范围：%s（共 %d 页）" % (",".join(str(x) for x in bad[:6]), total))
+    seen, res = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            res.append(x)
+    return res
+
+
 class PreviewDialog(QDialog):
-    """打印预览：每页缩略图"""
+    """打印预览：左侧页面缩略图，右侧大图查看（可翻页 / 放大缩小 / 整页适宽）"""
 
-    THUMB_W = 210
-    MAX_PAGES = 60
+    THUMB_W = 132
+    MAX_PAGES = 400
 
-    def __init__(self, parent, title, kind, path, sheet_name="", orient="keep"):
+    def __init__(self, parent, title, kind, path, sheet_name="", orient="keep", blank_pages=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
-        self.setFixedSize(860, 660)
+        self.setFixedSize(1120, 780)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
         self.setStyleSheet(QSS)
@@ -756,6 +808,14 @@ class PreviewDialog(QDialog):
         self._tmpdir = tempfile.mkdtemp(prefix="bp_prev_")
         self._worker = None
         self._pdf = None
+        self._blank = set(int(x) for x in (blank_pages or ()))
+        self._idx = 0
+        self._zoom = 1.0
+        self._fit = "width"
+        self._syncing = False
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.timeout.connect(self._render_main)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -768,21 +828,21 @@ class PreviewDialog(QDialog):
         shell_lay.addWidget(sheet)
         lay = QVBoxLayout(sheet)
         lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
 
         head = QHBoxLayout()
-        self.title_label = QLabel()
-        self.title_label.setObjectName("title")
+        t = QLabel()
+        t.setObjectName("title")
         tf = QFont("Microsoft YaHei UI")
         tf.setPixelSize(17)
         tf.setBold(True)
         tf.setLetterSpacing(QFont.AbsoluteSpacing, 1.0)
+        t.setFont(tf)
         fm = QFontMetrics(tf)
-        self.title_label.setFixedWidth(700)
-        self.title_label.setFont(tf)
-        self.title_label.setText(fm.elidedText(title, Qt.ElideMiddle, 700))
-        self.title_label.setToolTip(title)
-        head.addWidget(self.title_label)
+        t.setFixedWidth(1000)
+        t.setText(fm.elidedText(title, Qt.ElideMiddle, 996))
+        t.setToolTip(title)
+        head.addWidget(t)
         head.addStretch(1)
         close_btn = WinButton("✕", close=True)
         close_btn.clicked.connect(self.accept)
@@ -793,20 +853,82 @@ class PreviewDialog(QDialog):
         self.hint.setObjectName("sub")
         lay.addWidget(self.hint)
 
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        self._inner = QWidget()
-        self._inner.setStyleSheet("background: transparent;")
-        self._grid = QGridLayout(self._inner)
-        self._grid.setContentsMargins(4, 4, 4, 4)
-        self._grid.setSpacing(14)
-        self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.scroll.setWidget(self._inner)
-        lay.addWidget(self.scroll, 1)
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        self.thumbs = QListWidget()
+        self.thumbs.setObjectName("thumbs")
+        self.thumbs.setViewMode(QListWidget.IconMode)
+        self.thumbs.setFlow(QListWidget.TopToBottom)
+        self.thumbs.setWrapping(False)
+        self.thumbs.setMovement(QListWidget.Static)
+        self.thumbs.setResizeMode(QListWidget.Adjust)
+        self.thumbs.setIconSize(QSize(140, 178))
+        self.thumbs.setGridSize(QSize(176, 214))
+        self.thumbs.setFixedWidth(196)
+        self.thumbs.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.thumbs.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.thumbs.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.thumbs.currentRowChanged.connect(self._on_thumb_row)
+        body.addWidget(self.thumbs)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.prev_btn = QPushButton("◀ 上一页")
+        self.prev_btn.setObjectName("ghost")
+        self.prev_btn.clicked.connect(lambda: self._goto(self._idx - 1))
+        bar.addWidget(self.prev_btn)
+        self.next_btn = QPushButton("下一页 ▶")
+        self.next_btn.setObjectName("ghost")
+        self.next_btn.clicked.connect(lambda: self._goto(self._idx + 1))
+        bar.addWidget(self.next_btn)
+        self.page_lab = QLabel("—")
+        self.page_lab.setObjectName("chip")
+        bar.addWidget(self.page_lab)
+        bar.addStretch(1)
+        self.fit_btn = QPushButton("整页")
+        self.fit_btn.setObjectName("ghost")
+        self.fit_btn.setToolTip("在「按宽度铺满」和「整页显示」之间切换")
+        self.fit_btn.clicked.connect(self._toggle_fit)
+        bar.addWidget(self.fit_btn)
+        self.zoom_out_btn = QPushButton("－")
+        self.zoom_out_btn.setObjectName("ghost")
+        self.zoom_out_btn.setFixedWidth(36)
+        self.zoom_out_btn.setToolTip("缩小")
+        self.zoom_out_btn.clicked.connect(lambda: self._set_zoom(self._zoom / 1.25))
+        bar.addWidget(self.zoom_out_btn)
+        self.zoom_lab = QLabel("100%")
+        self.zoom_lab.setObjectName("chip")
+        self.zoom_lab.setFixedWidth(56)
+        self.zoom_lab.setAlignment(Qt.AlignCenter)
+        bar.addWidget(self.zoom_lab)
+        self.zoom_in_btn = QPushButton("＋")
+        self.zoom_in_btn.setObjectName("ghost")
+        self.zoom_in_btn.setFixedWidth(36)
+        self.zoom_in_btn.setToolTip("放大")
+        self.zoom_in_btn.clicked.connect(lambda: self._set_zoom(self._zoom * 1.25))
+        bar.addWidget(self.zoom_in_btn)
+        right.addLayout(bar)
+
+        self.viewer = QScrollArea()
+        self.viewer.setObjectName("viewer")
+        self.viewer.setWidgetResizable(True)
+        self.viewer.setFrameShape(QFrame.NoFrame)
+        self.viewer.setAlignment(Qt.AlignCenter)
+        self._canvas = QLabel()
+        self._canvas.setAlignment(Qt.AlignCenter)
+        self._canvas.setStyleSheet("background: transparent;")
+        self.viewer.setWidget(self._canvas)
+        right.addWidget(self.viewer, 1)
+        body.addLayout(right, 1)
+        lay.addLayout(body, 1)
 
         foot = QHBoxLayout()
+        self.foot_hint = QLabel("点左侧缩略图或按 ← → 翻页；Ctrl+滚轮 缩放")
+        self.foot_hint.setObjectName("muted")
+        foot.addWidget(self.foot_hint)
         foot.addStretch(1)
         ok = QPushButton("关闭")
         ok.setObjectName("primary")
@@ -815,10 +937,30 @@ class PreviewDialog(QDialog):
         foot.addWidget(ok)
         lay.addLayout(foot)
 
+        QShortcut(QKeySequence(Qt.Key_Left), self, activated=lambda: self._goto(self._idx - 1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, activated=lambda: self._goto(self._idx + 1))
+        QShortcut(QKeySequence(Qt.Key_PageUp), self, activated=lambda: self._goto(self._idx - 1))
+        QShortcut(QKeySequence(Qt.Key_PageDown), self, activated=lambda: self._goto(self._idx + 1))
+        self.viewer.viewport().installEventFilter(self)
+
         self._worker = PreviewWorker(kind, path, sheet_name, orient, self._tmpdir)
         self._worker.ready.connect(self._on_ready)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def eventFilter(self, obj, event):
+        if obj is self.viewer.viewport() and event.type() == QEvent.Wheel:
+            if event.modifiers() & Qt.ControlModifier:
+                dy = event.angleDelta().y()
+                if dy:
+                    self._set_zoom(self._zoom * (1.15 if dy > 0 else 1 / 1.15))
+                return True
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._pdf is not None and self._fit == "width":
+            self._resize_timer.start(120)
 
     def _on_failed(self, msg):
         self.hint.setText("预览失败：%s" % msg)
@@ -833,38 +975,99 @@ class PreviewDialog(QDialog):
         self._pdf = doc
         n = len(doc)
         show = min(n, self.MAX_PAGES)
-        cols = 3
+        self._syncing = True
         for i in range(show):
             try:
                 page = doc[i]
                 w_pt, h_pt = page.get_size()
                 scale = self.THUMB_W / float(w_pt or 1)
-                pil = page.render(scale=scale).to_pil().convert("RGB")
-            except Exception:
-                pil = None
-            if pil is not None:
-                img = pil.convert("RGB")
+                img = page.render(scale=scale).to_pil().convert("RGB")
                 buf = io.BytesIO()
                 img.save(buf, format="PNG")
                 pm = QPixmap()
                 pm.loadFromData(buf.getvalue(), "PNG")
-                lab_img = QLabel()
-                lab_img.setPixmap(pm)
-                lab_img.setStyleSheet("background: white; border: 1px solid rgba(170,160,200,0.55); border-radius: 4px;")
-                cap = QLabel("第 %d 页" % (i + 1))
-                cap.setAlignment(Qt.AlignCenter)
-                cap.setObjectName("sub")
-                cell = QVBoxLayout()
-                cell.setSpacing(3)
-                cell.addWidget(lab_img, 0, Qt.AlignHCenter)
-                cell.addWidget(cap)
-                box = QWidget()
-                box.setLayout(cell)
-                self._grid.addWidget(box, i // cols, i % cols)
+                icon = QIcon(pm)
+            except Exception:
+                icon = QIcon()
+            text = "第 %d 页" % (i + 1) + ("（空白）" if (i + 1) in self._blank else "")
+            item = QListWidgetItem(icon, text)
+            item.setSizeHint(QSize(168, 208))
+            item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
+            self.thumbs.addItem(item)
+        self._syncing = False
         if n > show:
-            self.hint.setText("共 %d 页，这里显示前 %d 页" % (n, show))
+            self.hint.setText("共 %d 页，左侧只列出前 %d 页" % (n, show))
         else:
-            self.hint.setText("共 %d 页（缩略图仅供核对内容，实际以打印为准）" % n)
+            self.hint.setText("共 %d 页 · 缩略图仅供核对，实际以打印为准" % n)
+        if show:
+            self.thumbs.setCurrentRow(0)
+            self._goto(0)
+        else:
+            self.page_lab.setText("空文档")
+
+    def _on_thumb_row(self, row):
+        if self._syncing or row < 0 or self._pdf is None:
+            return
+        self._goto(row)
+
+    def _goto(self, i):
+        if self._pdf is None:
+            return
+        n = self.thumbs.count()
+        if n <= 0:
+            return
+        i = max(0, min(n - 1, int(i)))
+        self._idx = i
+        if self.thumbs.currentRow() != i:
+            self._syncing = True
+            self.thumbs.setCurrentRow(i)
+            self._syncing = False
+        self.thumbs.scrollToItem(self.thumbs.item(i), QAbstractItemView.PositionAtCenter)
+        total = len(self._pdf)
+        self.page_lab.setText("第 %d / %d 页" % (i + 1, total))
+        self.prev_btn.setEnabled(i > 0)
+        self.next_btn.setEnabled(i < total - 1)
+        self._render_main()
+
+    def _toggle_fit(self):
+        self._fit = "page" if self._fit == "width" else "width"
+        self._zoom = 1.0
+        self._update_zoom_label()
+        self._render_main()
+
+    def _set_zoom(self, z):
+        z = max(0.3, min(4.0, float(z)))
+        self._zoom = z
+        self._update_zoom_label()
+        self._render_main()
+
+    def _update_zoom_label(self):
+        self.zoom_lab.setText("%d%%" % int(round(self._zoom * 100)))
+        self.fit_btn.setText("适宽" if self._fit == "page" else "整页")
+
+    def _render_main(self):
+        if self._pdf is None or self._idx >= len(self._pdf):
+            return
+        try:
+            page = self._pdf[self._idx]
+            w_pt, h_pt = page.get_size()
+            vw = max(240, self.viewer.viewport().width() - 36)
+            vh = max(240, self.viewer.viewport().height() - 36)
+            fit_w = vw / float(w_pt or 1)
+            fit_h = vh / float(h_pt or 1)
+            base = fit_w if self._fit == "width" else min(fit_w, fit_h)
+            scale = base * self._zoom
+            if w_pt * scale > 4200:
+                scale = 4200.0 / w_pt
+            img = page.render(scale=scale).to_pil().convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            pm = QPixmap()
+            pm.loadFromData(buf.getvalue(), "PNG")
+            self._canvas.setPixmap(pm)
+            self._canvas.setFixedSize(pm.size())
+        except Exception as e:  # noqa: BLE001
+            self._canvas.setText("渲染失败：%s" % e)
 
     def closeEvent(self, event):
         self._cleanup()
@@ -900,15 +1103,459 @@ class PreviewDialog(QDialog):
         self._drag = None
 
 
+class PdfMergeDialog(QDialog):
+    """PDF 合并：勾选文件、填页码（留空=整份）、上下调整顺序"""
+
+    def __init__(self, parent, entries):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setFixedSize(760, 620)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(QSS)
+        self._drag = None
+        self._entries = [dict(e) for e in entries]
+        self._rows = []
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = AuroraShell()
+        shell._radius = 20
+        outer.addWidget(shell)
+        shell_lay = QVBoxLayout(shell)
+        shell_lay.setContentsMargins(12, 12, 12, 12)
+        sheet = GlassCard()
+        shell_lay.addWidget(sheet)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        t = QLabel("PDF 合并")
+        t.setObjectName("title")
+        head.addWidget(t)
+        head.addStretch(1)
+        close_btn = WinButton("✕", close=True)
+        close_btn.clicked.connect(self.reject)
+        head.addWidget(close_btn)
+        lay.addLayout(head)
+
+        hint = QLabel("勾选要合并的项；「页码」留空 = 整份文件，也可填 1-3,5 这种范围（只合并这些页）。用 ↑ ↓ 调整先后，合并结果按列表从上到下依次拼接。")
+        hint.setObjectName("sub")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        colhead = QHBoxLayout()
+        colhead.setContentsMargins(6, 0, 6, 0)
+        for txt, w in (("", 24), ("文件", 0), ("页码", 120), ("顺序", 70)):
+            l = QLabel(txt)
+            l.setObjectName("muted")
+            if w:
+                l.setFixedWidth(w)
+            if txt == "文件":
+                colhead.addWidget(l, 1)
+            else:
+                colhead.addWidget(l)
+        lay.addLayout(colhead)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        self.vbox = QVBoxLayout(inner)
+        self.vbox.setContentsMargins(4, 2, 4, 2)
+        self.vbox.setSpacing(6)
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+
+        for e in self._entries:
+            row = self._make_row(e)
+            self._rows.append(row)
+        self._relayout()
+
+        foot = QHBoxLayout()
+        self.count_lab = QLabel("")
+        self.count_lab.setObjectName("sub")
+        foot.addWidget(self.count_lab)
+        foot.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        ok = QPushButton("选择输出位置并合并")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._ok)
+        foot.addWidget(ok)
+        lay.addLayout(foot)
+        self._update_count()
+
+    def _make_row(self, e):
+        w = QWidget()
+        w.setStyleSheet("background: transparent;")
+        h = QHBoxLayout(w)
+        h.setContentsMargins(2, 0, 2, 0)
+        h.setSpacing(6)
+        cb = QCheckBox()
+        cb.setChecked(bool(e.get("checked", True)))
+        cb.toggled.connect(self._update_count)
+        h.addWidget(cb)
+        nm = e.get("name") or os.path.basename(e.get("path", ""))
+        lab = QLabel(nm)
+        lab.setToolTip("%s\n共 %s 页" % (e.get("path", ""), e.get("pages_total") or "?"))
+        lab.setMinimumWidth(200)
+        h.addWidget(lab, 1)
+        ed = QLineEdit()
+        ed.setPlaceholderText("全部（可填 1-3,5）")
+        ed.setFixedWidth(120)
+        ed.setFixedHeight(30)
+        ed.setToolTip("留空 = 整份文件；例：1-3,5 表示只合并第 1~3 页和第 5 页")
+        h.addWidget(ed)
+        up = QPushButton("↑")
+        up.setObjectName("ghost")
+        up.setFixedSize(32, 30)
+        up.setToolTip("上移")
+        dn = QPushButton("↓")
+        dn.setObjectName("ghost")
+        dn.setFixedSize(32, 30)
+        dn.setToolTip("下移")
+        h.addWidget(up)
+        h.addWidget(dn)
+        row = {"entry": e, "widget": w, "cb": cb, "edit": ed, "up": up, "dn": dn, "name": lab}
+        up.clicked.connect(lambda _=False, r=row: self._move(r, -1))
+        dn.clicked.connect(lambda _=False, r=row: self._move(r, +1))
+        return row
+
+    def _relayout(self):
+        while self.vbox.count():
+            it = self.vbox.takeAt(0)
+            if it.widget() is not None:
+                it.widget().setParent(None)
+        for i, r in enumerate(self._rows):
+            r["up"].setEnabled(i > 0)
+            r["dn"].setEnabled(i < len(self._rows) - 1)
+            self.vbox.addWidget(r["widget"])
+        self.vbox.addStretch(1)
+
+    def _move(self, row, delta):
+        i = self._rows.index(row)
+        j = i + delta
+        if 0 <= j < len(self._rows):
+            self._rows[i], self._rows[j] = self._rows[j], self._rows[i]
+            self._relayout()
+
+    def _update_count(self):
+        n = sum(1 for r in self._rows if r["cb"].isChecked())
+        self.count_lab.setText("已选 %d / %d 项" % (n, len(self._rows)))
+
+    def _ok(self):
+        checked = [r for r in self._rows if r["cb"].isChecked()]
+        if not checked:
+            self.count_lab.setText("请至少勾选一项")
+            return
+        for r in checked:
+            e = r["entry"]
+            try:
+                total = int(e.get("pages_total") or 0) or None
+                pages = _parse_ranges(r["edit"].text(), total)
+            except ValueError as ex:
+                r["edit"].setFocus()
+                self.count_lab.setText("「%s」：%s" % (r["name"].text(), ex))
+                return
+            e["pages"] = pages if pages else None
+            e["use_pages"] = True
+        self._result = [r["entry"] for r in checked]
+        self.accept()
+
+    def sources(self):
+        return getattr(self, "_result", [])
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+
+class PdfSplitDialog(QDialog):
+    """PDF 分割：选一个文件，按自定义页码提取 / 拆分"""
+
+    def __init__(self, parent, entries):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setFixedSize(620, 420)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(QSS)
+        self._drag = None
+        self._entries = [dict(e) for e in entries]
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = AuroraShell()
+        shell._radius = 20
+        outer.addWidget(shell)
+        shell_lay = QVBoxLayout(shell)
+        shell_lay.setContentsMargins(12, 12, 12, 12)
+        sheet = GlassCard()
+        shell_lay.addWidget(sheet)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        t = QLabel("PDF 分割")
+        t.setObjectName("title")
+        head.addWidget(t)
+        head.addStretch(1)
+        close_btn = WinButton("✕", close=True)
+        close_btn.clicked.connect(self.reject)
+        head.addWidget(close_btn)
+        lay.addLayout(head)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(8)
+        l1 = QLabel("源文件")
+        l1.setFixedWidth(64)
+        r1.addWidget(l1)
+        self.combo = QComboBox()
+        for e in self._entries:
+            tot = e.get("pages_total")
+            label = e.get("name") or os.path.basename(e.get("path", ""))
+            if tot:
+                label += "（%s 页）" % tot
+            self.combo.addItem(label, e)
+        self.combo.setFixedHeight(30)
+        r1.addWidget(self.combo, 1)
+        brow = QPushButton("浏览…")
+        brow.setObjectName("ghost")
+        brow.clicked.connect(self._browse)
+        r1.addWidget(brow)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(8)
+        l2 = QLabel("页码")
+        l2.setFixedWidth(64)
+        r2.addWidget(l2)
+        self.range_edit = QLineEdit()
+        self.range_edit.setPlaceholderText("如 1-3,5-8 或 2-（2 页到末尾）；留空 = 全部页")
+        self.range_edit.setFixedHeight(30)
+        r2.addWidget(self.range_edit, 1)
+        lay.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.setSpacing(8)
+        l3 = QLabel("方式")
+        l3.setFixedWidth(64)
+        r3.addWidget(l3)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("把选中的页合并成一个新 PDF", "single")
+        self.mode_combo.addItem("按页码范围分别保存（1-3 一个、5-8 一个）", "ranges")
+        self.mode_combo.addItem("每页单独保存成一个 PDF", "each")
+        self.mode_combo.setFixedHeight(30)
+        r3.addWidget(self.mode_combo, 1)
+        lay.addLayout(r3)
+
+        self.msg = QLabel("")
+        self.msg.setObjectName("sub")
+        self.msg.setWordWrap(True)
+        lay.addWidget(self.msg)
+        lay.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        ok = QPushButton("下一步：选择保存位置")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._ok)
+        foot.addWidget(ok)
+        lay.addLayout(foot)
+        self._result = None
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择要分割的 PDF 或 Word 文件", "",
+                                              "PDF 与 Word 文件 (*.pdf *.doc *.docx *.docm *.rtf *.wps)")
+        if not path:
+            return
+        kind = wps_print.file_kind(path)
+        if kind not in ("pdf", "word"):
+            self.msg.setText("这里只支持 PDF 或 Word 文件")
+            return
+        e = {"kind": kind, "path": path, "sheet": "", "orient": "keep",
+             "name": os.path.basename(path), "pages_total": 0}
+        self._entries.append(e)
+        self.combo.addItem(e["name"], e)
+        self.combo.setCurrentIndex(self.combo.count() - 1)
+
+    def _ok(self):
+        e = self.combo.currentData()
+        if not e:
+            self.msg.setText("请先选择要分割的文件")
+            return
+        try:
+            total = int(e.get("pages_total") or 0) or None
+            _parse_ranges(self.range_edit.text(), total)
+        except ValueError as ex:
+            self.msg.setText("页码有问题：%s" % ex)
+            return
+        self._result = dict(e)
+        self._result["range_text"] = self.range_edit.text().strip()
+        self._result["mode"] = self.mode_combo.currentData()
+        self.accept()
+
+    def params(self):
+        return self._result
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+
+class SplitWorker(QThread):
+    """PDF 分割后台线程：必要时先把 Word/Excel 转成临时 PDF，再按页码提取"""
+    progress = Signal(str)
+    done = Signal(str, str)   # 说明文字, 输出所在文件夹
+    failed = Signal(str)
+
+    def __init__(self, kind, path, sheet, orient, range_text, mode, out_path="", out_dir="", base=""):
+        super().__init__()
+        self.kind = kind
+        self.path = path
+        self.sheet = sheet
+        self.orient = orient or "keep"
+        self.range_text = range_text or ""
+        self.mode = mode
+        self.out_path = out_path
+        self.out_dir = out_dir
+        self.base = base or "文件"
+
+    def _target(self, folder, filename):
+        p = os.path.join(folder, filename)
+        k = 1
+        while os.path.exists(p):
+            k += 1
+            stem, ext = os.path.splitext(filename)
+            p = os.path.join(folder, "%s(%d)%s" % (stem, k, ext))
+        return p
+
+    def run(self):
+        import pypdfium2 as pdfium
+        tmp = tempfile.mkdtemp(prefix="bp_split_")
+        try:
+            self.progress.emit("正在准备文件…")
+            if self.kind == "pdf":
+                pdf_path = self.path
+            elif self.kind == "word":
+                pdf_path = os.path.join(tmp, "src.pdf")
+                sess = doc_print.WpsWriterSession()
+                try:
+                    o = self.orient if self.orient in ("landscape", "portrait") else None
+                    doc_print.export_word_pdf(sess, self.path, pdf_path, orient=o)
+                finally:
+                    sess.quit()
+            else:
+                pdf_path = os.path.join(tmp, "src.pdf")
+                sess = wps_print.WpsSession()
+                try:
+                    wps_print.export_sheet_pdf(sess, self.path, self.sheet, pdf_path, orient=self.orient)
+                finally:
+                    sess.quit()
+            src = pdfium.PdfDocument(pdf_path)
+            try:
+                n = len(src)
+                if n <= 0:
+                    raise ValueError("文件里没有页面")
+                self.progress.emit("正在分割（共 %d 页）…" % n)
+                if self.mode == "single":
+                    idx = _parse_ranges(self.range_text, n)
+                    if not idx:
+                        idx = list(range(1, n + 1))
+                    dst = pdfium.PdfDocument.new()
+                    try:
+                        dst.import_pages(src, [p - 1 for p in idx])
+                        dst.save(self.out_path)
+                    finally:
+                        dst.close()
+                    self.done.emit("已提取 %d 页 → %s" % (len(idx), self.out_path),
+                                   os.path.dirname(self.out_path))
+                elif self.mode == "ranges":
+                    parts = [x.strip() for x in self.range_text.replace("，", ",").replace("；", ",")
+                             .replace(";", ",").split(",") if x.strip()]
+                    if not parts:
+                        parts = ["1-%d" % n]
+                    outs = []
+                    for part in parts:
+                        idx = _parse_ranges(part, n)
+                        if not idx:
+                            continue
+                        label = part.replace(" ", "").replace("—", "-").replace("到", "-")
+                        name = "%s_%s.pdf" % (self.base, label)
+                        outp = self._target(self.out_dir, name)
+                        dst = pdfium.PdfDocument.new()
+                        try:
+                            dst.import_pages(src, [p - 1 for p in idx])
+                            dst.save(outp)
+                        finally:
+                            dst.close()
+                        outs.append(os.path.basename(outp))
+                    if not outs:
+                        raise ValueError("没有可保存的页码")
+                    self.done.emit("已拆分成 %d 个文件：%s" % (len(outs), "、".join(outs[:6]) + ("…" if len(outs) > 6 else "")),
+                                   self.out_dir)
+                else:  # each
+                    idx = _parse_ranges(self.range_text, n)
+                    if not idx:
+                        idx = list(range(1, n + 1))
+                    outs = []
+                    for p in idx:
+                        name = "%s_第%d页.pdf" % (self.base, p)
+                        outp = self._target(self.out_dir, name)
+                        dst = pdfium.PdfDocument.new()
+                        try:
+                            dst.import_pages(src, [p - 1])
+                            dst.save(outp)
+                        finally:
+                            dst.close()
+                        outs.append(os.path.basename(outp))
+                    self.done.emit("已生成 %d 个单页 PDF（%s）" % (len(outs), self.out_dir), self.out_dir)
+            finally:
+                src.close()
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class MergeWorker(QThread):
-    """把勾选的内容合并导出成一个 PDF"""
+    """把勾选的内容合并导出成一个 PDF（支持每个来源只取指定页码）"""
     progress = Signal(str)
     done = Signal(str, int)
     failed = Signal(str)
 
     def __init__(self, sources, out_path):
         super().__init__()
-        self.sources = sources      # [{"kind","path","sheet","orient","name"}]
+        self.sources = sources      # [{"kind","path","sheet","orient","name","pages"(1起页码列表或None)}]
         self.out_path = out_path
         self._tmpdir = tempfile.mkdtemp(prefix="bp_merge_")
 
@@ -939,6 +1586,8 @@ class MergeWorker(QThread):
                         wps_print.export_sheet_pdf(excel_sess, src["path"], src["sheet"], out,
                                                    orient=src.get("orient") or "keep")
                         parts.append(out)
+                    else:
+                        raise ValueError("不支持的来源类型：%s" % kind)
             finally:
                 try:
                     if word_sess is not None:
@@ -953,15 +1602,26 @@ class MergeWorker(QThread):
             self.progress.emit("正在合并 PDF…")
             dst = pdfium.PdfDocument.new()
             total = 0
-            for pth in parts:
+            for src, pth in zip(self.sources, parts):
                 sdoc = pdfium.PdfDocument(pth)
                 try:
                     n = len(sdoc)
-                    if n:
-                        dst.import_pages(sdoc, list(range(n)))
-                        total += n
+                    if n <= 0:
+                        continue
+                    want = src.get("pages")
+                    if want:
+                        bad = [p for p in want if p < 1 or p > n]
+                        if bad:
+                            raise ValueError("「%s」页码超出范围（共 %d 页）" % (src.get("name") or "", n))
+                        indices = [int(p) - 1 for p in want]
+                    else:
+                        indices = list(range(n))
+                    dst.import_pages(sdoc, indices)
+                    total += len(indices)
                 finally:
                     sdoc.close()
+            if total <= 0:
+                raise ValueError("没有可合并的页面")
             dst.save(self.out_path)
             try:
                 dst.close()
@@ -1200,6 +1860,7 @@ class MainWindow(QMainWindow):
         self.prefs = self._load_prefs()
         self._failed_keys = set()
         self.merge_worker = None
+        self.split_worker = None
         self.preview_dlg = None
 
         self._build_ui()
@@ -1374,12 +2035,17 @@ class MainWindow(QMainWindow):
         for text, slot in (("添加文件", self._add_files),
                            ("添加文件夹", self._add_folder),
                            ("删除选中", self._delete_selected),
-                           ("按名称排序", self._sort_by_name),
-                           ("合并导出 PDF", self._merge_export_pdf)):
+                           ("按名称排序", self._sort_by_name)):
             b = QPushButton(text)
             b.setObjectName("ghost")
             b.clicked.connect(slot)
             h1.addWidget(b)
+        self.pdf_tool_btn = QPushButton("PDF 工具 ▾")
+        self.pdf_tool_btn.setObjectName("ghost")
+        self.pdf_tool_btn.setCursor(Qt.PointingHandCursor)
+        self.pdf_tool_btn.setToolTip("PDF 合并 / PDF 分割 / 导出为 PDF")
+        self.pdf_tool_btn.clicked.connect(self._show_pdf_tool_menu)
+        h1.addWidget(self.pdf_tool_btn)
         v1.addLayout(h1)
 
         self.file_list = FileList()
@@ -2103,7 +2769,8 @@ class MainWindow(QMainWindow):
         orient = st.get("orient", "keep")
         dlg = PreviewDialog(self, "%s · %s" % (f["name"], sheet_name),
                             f.get("kind", "excel"), f["path"],
-                            sheet_name=sheet_name, orient=orient)
+                            sheet_name=sheet_name, orient=orient,
+                            blank_pages=f.get("blank_pages") or [])
         dlg.move(self.geometry().center() - dlg.rect().center())
         self.preview_dlg = dlg
         dlg.exec()
@@ -2423,6 +3090,125 @@ class MainWindow(QMainWindow):
         self._rebuild_table()
         self.status_label.setText("已按文件名排序")
 
+    # ---------- PDF 工具（合并 / 分割 / 导出为 PDF）
+    def _source_entries(self):
+        """把当前导入且读取完的条目整理成 PDF 工具可用的来源（顺序 = 区域① 列表顺序）"""
+        entries = []
+        for f in self.files:
+            if not f.get("inspected") or f.get("error"):
+                continue
+            kind = f.get("kind", "excel")
+            smap = self.settings.get(f["id"], {})
+            if kind in ("word", "pdf"):
+                s0 = f["sheets"][0] if f["sheets"] else {}
+                entries.append({"kind": kind, "path": f["path"], "sheet": "", "orient": "keep",
+                                "name": f["name"], "pages_total": s0.get("pages") or 0,
+                                "checked": True})
+            else:
+                for s in f["sheets"]:
+                    st = smap.get(s["name"], {})
+                    entries.append({"kind": "excel", "path": f["path"], "sheet": s["name"],
+                                    "orient": st.get("orient", "keep"),
+                                    "name": "%s · %s" % (f["name"], s["name"]),
+                                    "pages_total": s.get("pages") or 0,
+                                    "checked": bool(st.get("print", False)) and not s.get("blank")})
+        return entries
+
+    def _show_pdf_tool_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(QSS)
+        a1 = menu.addAction("PDF 合并…")
+        a1.setToolTip("按顺序合并多个文件，可给每个文件指定页码")
+        a2 = menu.addAction("PDF 分割…")
+        a2.setToolTip("按自定义页码提取 / 拆分成新文件")
+        menu.addSeparator()
+        a3 = menu.addAction("导出为 PDF（按当前勾选打包成一个 PDF）…")
+        a1.triggered.connect(self._pdf_merge_dialog)
+        a2.triggered.connect(self._pdf_split_dialog)
+        a3.triggered.connect(self._merge_export_pdf)
+        pos = self.pdf_tool_btn.mapToGlobal(QPoint(0, self.pdf_tool_btn.height() + 4))
+        menu.exec(pos)
+
+    def _pdf_merge_dialog(self):
+        entries = self._source_entries()
+        if not entries:
+            self.status_label.setText("请先导入要合并的文件（Excel / Word / PDF）")
+            return
+        dlg = PdfMergeDialog(self, entries)
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        sources = dlg.sources()
+        if not sources:
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "PDF 合并 - 保存为", "合并.pdf", "PDF 文件 (*.pdf)")
+        if not out:
+            return
+        if not out.lower().endswith(".pdf"):
+            out += ".pdf"
+        self._run_merge(sources, out)
+
+    def _pdf_split_dialog(self):
+        entries = self._source_entries()
+        dlg = PdfSplitDialog(self, entries)
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        p = dlg.params()
+        if not p:
+            return
+        base = os.path.splitext(p.get("name") or os.path.basename(p["path"]))[0]
+        if p["kind"] == "excel" and p.get("sheet"):
+            base = "%s_%s" % (os.path.splitext(os.path.basename(p["path"]))[0], p["sheet"])
+        mode = p["mode"]
+        if self.split_worker is not None and self.split_worker.isRunning():
+            self.status_label.setText("上一个分割任务还在进行，请稍候…")
+            return
+        if mode == "single":
+            out, _ = QFileDialog.getSaveFileName(self, "PDF 分割 - 保存为", base + "_提取.pdf", "PDF 文件 (*.pdf)")
+            if not out:
+                return
+            if not out.lower().endswith(".pdf"):
+                out += ".pdf"
+            worker = SplitWorker(p["kind"], p["path"], p.get("sheet", ""), p.get("orient", "keep"),
+                                 p["range_text"], "single", out_path=out, base=base)
+        else:
+            d = QFileDialog.getExistingDirectory(self, "选择保存分割文件的文件夹")
+            if not d:
+                return
+            worker = SplitWorker(p["kind"], p["path"], p.get("sheet", ""), p.get("orient", "keep"),
+                                 p["range_text"], mode, out_dir=d, base=base)
+        self.status_label.setText("正在分割 PDF…")
+        self.pdf_tool_btn.setEnabled(False)
+        self.split_worker = worker
+        worker.progress.connect(lambda msg: self.status_label.setText(msg))
+        worker.done.connect(self._on_split_done)
+        worker.failed.connect(self._on_split_failed)
+        worker.start()
+
+    def _on_split_done(self, msg, folder):
+        self.pdf_tool_btn.setEnabled(True)
+        self.status_label.setText("PDF 分割完成：" + msg)
+        self._append_log("PDF 分割：" + msg)
+        try:
+            os.startfile(folder)
+        except Exception:
+            pass
+
+    def _on_split_failed(self, msg):
+        self.pdf_tool_btn.setEnabled(True)
+        self.status_label.setText("PDF 分割失败：%s" % msg)
+        self._append_log("PDF 分割失败：%s" % msg)
+
+    def _run_merge(self, sources, out):
+        self.status_label.setText("正在合并导出 %d 项…" % len(sources))
+        self.pdf_tool_btn.setEnabled(False)
+        self.merge_worker = MergeWorker(sources, out)
+        self.merge_worker.progress.connect(lambda msg: self.status_label.setText(msg))
+        self.merge_worker.done.connect(lambda pth, total: self._on_merge_done(pth, total))
+        self.merge_worker.failed.connect(lambda msg: self._on_merge_failed(msg))
+        self.merge_worker.start()
+
     def _merge_export_pdf(self):
         if self.merge_worker is not None and self.merge_worker.isRunning():
             self.status_label.setText("正在合并导出，请稍候…")
@@ -2437,25 +3223,20 @@ class MainWindow(QMainWindow):
                     "sheet": sh["name"],
                     "orient": sh.get("orientation", "keep"),
                     "name": "%s · %s" % (it.get("name") or os.path.basename(it["path"]), sh["name"]),
+                    "pages": None,
                 })
         if not sources:
             self.status_label.setText("还没有勾选任何要合并的内容")
             return
-        out, _ = QFileDialog.getSaveFileName(self, "合并导出为 PDF", "合并导出.pdf", "PDF 文件 (*.pdf)")
+        out, _ = QFileDialog.getSaveFileName(self, "导出为 PDF", "导出.pdf", "PDF 文件 (*.pdf)")
         if not out:
             return
         if not out.lower().endswith(".pdf"):
             out += ".pdf"
-        self.status_label.setText("正在合并导出 %d 项…" % len(sources))
-        self.foot_log.setEnabled(False)
-        self.merge_worker = MergeWorker(sources, out)
-        self.merge_worker.progress.connect(lambda msg: self.status_label.setText(msg))
-        self.merge_worker.done.connect(lambda pth, total: self._on_merge_done(pth, total))
-        self.merge_worker.failed.connect(lambda msg: self._on_merge_failed(msg))
-        self.merge_worker.start()
+        self._run_merge(sources, out)
 
     def _on_merge_done(self, path, total):
-        self.foot_log.setEnabled(True)
+        self.pdf_tool_btn.setEnabled(True)
         self.status_label.setText("合并导出完成：共 %d 页 → %s" % (total, path))
         self._append_log("合并导出 PDF：%s（%d 页）" % (path, total))
         try:
@@ -2464,7 +3245,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _on_merge_failed(self, msg):
-        self.foot_log.setEnabled(True)
+        self.pdf_tool_btn.setEnabled(True)
         self.status_label.setText("合并导出失败：%s" % msg)
         self._append_log("合并导出失败：%s" % msg)
 
