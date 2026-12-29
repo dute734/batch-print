@@ -75,6 +75,15 @@ QPushButton:disabled { color: #b9b4cc; background: rgba(255,255,255,0.55);
     border-bottom: 2px solid rgba(226,220,240,0.7); }
 QPushButton#ghost { padding: 4px 10px; font-size: 11px; }
 QPushButton#danger { color: #b93a45; }
+/* ②表格里的三件套（份数/方向/分页）统一成同样大小 */
+QPushButton#cellBtn {
+    padding: 0px 4px; font-size: 12px; border-radius: 9px;
+    min-height: 0px; max-height: 999px;
+}
+QComboBox#cellCombo {
+    padding: 0px 6px; font-size: 12px; border-radius: 9px;
+    min-height: 22px; max-height: 22px;
+}
 QPushButton#primary {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 #ffb3d0, stop:0.5 #b9a0f2, stop:1 #86c9f3);
@@ -850,9 +859,9 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(1, 230)
         self.table.setColumnWidth(3, 56)
         self.table.setColumnWidth(4, 150)
-        self.table.setColumnWidth(5, 74)
-        self.table.setColumnWidth(6, 116)
-        self.table.setColumnWidth(7, 84)
+        self.table.setColumnWidth(5, 104)
+        self.table.setColumnWidth(6, 104)
+        self.table.setColumnWidth(7, 104)
         self.table.itemChanged.connect(self._on_item_changed)
         v2.addWidget(self.table, 1)
 
@@ -1263,16 +1272,17 @@ class MainWindow(QMainWindow):
             self.table.setItem(i, 3, pages_item)
             self.table.setItem(i, 4, QTableWidgetItem(""))
             spin = GlassStepper(int(st["copies"]))
-            spin.setFixedWidth(66)
+            spin.setFixedSize(96, 26)
             spin.valueChanged.connect(lambda v, r=i: self._set_cell(r, "copies", v))
             self.table.setCellWidget(i, 5, spin)
             combo = QComboBox()
+            combo.setObjectName("cellCombo")
             for label, val in (("保持原样", "keep"), ("横向", "landscape"),
                                ("纵向", "portrait"), ("适应一页宽", "fitwidth")):
                 combo.addItem(label, val)
             idx = combo.findData(st["orient"])
             combo.setCurrentIndex(max(0, idx))
-            combo.setFixedHeight(22)
+            combo.setFixedSize(96, 26)
             combo.currentIndexChanged.connect(
                 lambda _i, r=i, c=combo: self._set_cell(r, "orient", c.currentData()))
             self.table.setCellWidget(i, 6, combo)
@@ -1283,9 +1293,9 @@ class MainWindow(QMainWindow):
                     first = min(per)
                     label = "第%d页×%d" % (first, per[first]) if len(per) == 1 else "%d 页单独" % len(per)
                 btn = QPushButton(label)
-                btn.setObjectName("ghost")
+                btn.setObjectName("cellBtn")
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setFixedHeight(22)
+                btn.setFixedSize(96, 26)
                 btn.setToolTip("给这份文件的每一页单独设份数（如第 1 页 2 份，其余 1 份）")
                 btn.clicked.connect(lambda _=False, ff=f, ss=s: self._edit_page_copies(ff, ss))
                 self.table.setCellWidget(i, 7, btn)
