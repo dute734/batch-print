@@ -43,6 +43,7 @@ def main():
         "--collect-all", "pypdfium2",
         "--hidden-import", "pypdfium2_raw",
         "--icon", os.path.join(BASE, "图标.ico"),
+        "--version-file", os.path.join(BASE, "version_info.txt"),
         "--add-data", os.path.join(BASE, "图标.png") + ";.",
     ]
     for mod in QT_EXCLUDES:

@@ -248,7 +248,7 @@ def inspect_word(session, path):
 
 
 def print_word(session, path, copies, orient, blank_pages=None, printer_name=None,
-               page_copies=None):
+               page_copies=None, duplex=None, nup=1):
     """打印整篇 Word；返回说明文字
 
     注意：WPS 文字的 PrintOut(Copies=n) 参数不可靠（实测只出 1 份），
@@ -256,6 +256,7 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
     blank_pages 里的页码不打印：WPS 文字实测不认 PageRanges / From-To，
     所以有空白页时先导出成临时 PDF，再按 PDF 的页面逐页送打印机（真跳页）。
     page_copies 是分页份数（如 {1: 2}），有它就一律走 PDF 通道，否则打不出差异。
+    duplex / nup 见 print_pdf。
     """
     import time
     from wps_print import hide_print_dialogs
@@ -273,7 +274,9 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
     total = 0
     try:
         doc = session.open(path)
-        if orient == "landscape":
+        if int(nup or 1) > 1:
+            pass           # 拼版不改页面方向，由 print_pdf 决定横向纸张
+        elif orient == "landscape":
             doc.PageSetup.Orientation = WD_ORIENT_LANDSCAPE
         elif orient == "portrait":
             doc.PageSetup.Orientation = WD_ORIENT_PORTRAIT
@@ -308,7 +311,7 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
                         pass
                     doc = None
                     return print_pdf(tmp, n, orient, printer_name, blank_pages=blanks,
-                                     page_copies=per)
+                                     page_copies=per, duplex=duplex, nup=nup)
             finally:
                 try:
                     os.remove(tmp)
@@ -346,6 +349,31 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
                 doc.Close(0)
             except Exception:
                 pass
+
+
+def export_word_pdf(session, path, out_path, orient=None):
+    """把 Word 导出成 PDF（打印预览 / 合并导出 PDF 用）。out_path 必须是 .pdf 路径"""
+    doc = session.open(path)
+    try:
+        if orient == "landscape":
+            doc.PageSetup.Orientation = WD_ORIENT_LANDSCAPE
+        elif orient == "portrait":
+            doc.PageSetup.Orientation = WD_ORIENT_PORTRAIT
+        try:
+            doc.ExportAsFixedFormat(out_path, 17)
+        except Exception:
+            try:
+                doc.SaveAs2(out_path, 17)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError("导出 PDF 失败：%s" % e)
+    finally:
+        try:
+            doc.Close(0)
+        except Exception:
+            pass
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError("导出 PDF 失败（没有生成文件）")
+    return out_path
 
 
 # ------------------------------------------------------------------ PDF
@@ -467,8 +495,11 @@ def inspect_pdf(path):
     return data
 
 
-def _make_dc(printer_name, landscape):
-    """按指定纸张方向创建打印机 DC（不影响系统默认设置）"""
+def _make_dc(printer_name, landscape, duplex=None):
+    """按指定纸张方向创建打印机 DC（不影响系统默认设置）
+
+    duplex: None 不指定；1 单面；2 双面长边；3 双面短边
+    """
     import win32print
     import win32gui
     import win32ui
@@ -479,6 +510,12 @@ def _make_dc(printer_name, landscape):
     finally:
         win32print.ClosePrinter(h)
     dm.Orientation = 2 if landscape else 1
+    if duplex in (1, 2, 3):
+        try:
+            dm.Duplex = int(duplex)
+            dm.Fields = int(dm.Fields) | 0x1000        # DM_DUPLEX
+        except Exception:
+            pass
     hdc = win32gui.CreateDC("WINSPOOL", printer_name, dm)
     return win32ui.CreateDCFromHandle(hdc)
 
@@ -538,19 +575,47 @@ def _blit_fit(dc, img, box_w, box_h, dpi_hint=None):
         top = bottom
 
 
+def _compose_nup(doc, chunk, dpi_use, pw, ph, nup):
+    """把 nup（2 或 4）页拼到一张设备像素大小的白纸上，返回 RGB 图"""
+    from PIL import Image
+    cols, rows = 2, nup // 2          # 2合1：2列×1行；4合1：2×2
+    canvas = Image.new("RGB", (pw, ph), "white")
+    margin = max(6, int(min(pw, ph) * 0.025))
+    cw = max(1, (pw - margin * (cols + 1)) // cols)
+    ch = max(1, (ph - margin * (rows + 1)) // rows)
+    for idx, i in enumerate(chunk):
+        img = doc.render(i, dpi_use)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        scale = min(cw / float(img.width), ch / float(img.height))
+        nw = max(1, int(round(img.width * scale)))
+        nh = max(1, int(round(img.height * scale)))
+        if (nw, nh) != img.size:
+            img = img.resize((nw, nh), Image.LANCZOS)
+        r, c = divmod(idx, cols)
+        x = margin + c * (cw + margin) + (cw - nw) // 2
+        y = margin + r * (ch + margin) + (ch - nh) // 2
+        canvas.paste(img, (x, y))
+    return canvas
+
+
 def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_pages=None,
-              page_copies=None):
+              page_copies=None, duplex=None, nup=1):
     """打印 PDF；orient: keep / landscape / portrait / fitwidth；返回说明文字
 
     blank_pages 里的页码（1 起）会被跳过，不送打印。
     page_copies 是「某页单独打几份」的字典，如 {1: 2} 表示第 1 页打 2 份，
-    没写到的页按 copies 打。实现上按「轮次」提交：第 1 轮打所有页，第 2 轮只打
-    要 2 份的那几页……这样每页张数对得上，也不会把整份文件重复打。
+    没写到的页按 copies 打；值为 0 表示该页不打印（指定页码功能）。
+    duplex: None 保持打印机默认；1 单面；2 双面长边；3 双面短边
+    nup: 每张纸拼几页（1 / 2 / 4）
     """
     from PIL import ImageWin, Image
     import win32con
 
     base = max(1, int(copies))
+    nup = int(nup or 1)
+    if nup not in (1, 2, 4):
+        nup = 1
     per = {}
     for k, v in (page_copies or {}).items():
         try:
@@ -562,17 +627,22 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
         if not doc.page_count:
             raise RuntimeError("这个 PDF 没有页面")
         skip = {int(p) for p in (blank_pages or ())}
-        keep = [i for i in range(doc.page_count) if (i + 1) not in skip]
+        keep = [i for i in range(doc.page_count)
+                if (i + 1) not in skip and per.get(i + 1, base) > 0]
         if not keep:
             raise RuntimeError("整份 PDF 都是空白页，已跳过")
 
         def copies_of(page_no):
             return per.get(page_no, base)
 
-        custom = any(copies_of(i + 1) != base for i in keep)
+        custom = any(copies_of(i + 1) != base for i in keep) or any(
+            per.get(i + 1, base) == 0 for i in range(doc.page_count)
+            if (i + 1) not in skip)
         w0, h0 = doc.page_size(0)
         base_landscape = w0 > h0
-        if orient == "landscape":
+        if nup > 1:
+            landscape = (orient != "portrait")     # 拼版默认横向更省纸
+        elif orient == "landscape":
             landscape = True
         elif orient == "portrait":
             landscape = False
@@ -587,7 +657,7 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
         for this_round in batches:
             if not this_round:
                 continue
-            dc = _make_dc(printer_name, landscape)
+            dc = _make_dc(printer_name, landscape, duplex)
             try:
                 pw = dc.GetDeviceCaps(win32con.HORZRES)
                 ph = dc.GetDeviceCaps(win32con.VERTRES)
@@ -607,58 +677,81 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
                                                      dc.GetDeviceCaps(win32con.LOGPIXELSY)))
                 dc.StartDoc("批量打印 - %s" % os.path.basename(path))
                 try:
-                    for i in this_round:
-                        img = doc.render(i, dpi_use)
-                        pw_pt, ph_pt = doc.page_size(i)
-                        page_landscape = pw_pt > ph_pt
-                        if page_landscape != landscape:
-                            img = img.rotate(90, expand=True)
-                        if img.mode != "RGB":
-                            img = img.convert("RGB")
-                        if orient == "fitwidth":
-                            # 适应一页宽：按页宽缩放定比例，再按页高切片续页
-                            scale = pw / float(img.width)
-                            total_h = max(1, int(round(img.height * scale)))
-                            slices = (total_h + ph - 1) // ph
-                            for s in range(slices):
-                                top = s * ph
-                                band_h = min(ph, total_h - top)
-                                if band_h <= 0:
-                                    break
-                                st = int(top / scale)
-                                sb = int((top + band_h) / scale + 0.999999)
-                                st = max(0, min(img.height - 1, st))
-                                sb = max(st + 1, min(img.height, sb))
-                                piece = img.crop((0, st, img.width, sb))
-                                piece = piece.resize((pw, band_h), Image.LANCZOS)
-                                dc.StartPage()
-                                _raw_blit(dc.GetHandleOutput(), piece, 0, 0)
-                                dc.EndPage()
-                        else:
+                    if nup > 1:
+                        for k in range(0, len(this_round), nup):
+                            chunk = this_round[k:k + nup]
+                            canvas = _compose_nup(doc, chunk, dpi_use, pw, ph, nup)
                             dc.StartPage()
-                            _blit_fit(dc, img, pw, ph)
+                            _raw_blit(dc.GetHandleOutput(), canvas, 0, 0)
                             dc.EndPage()
-                        if _DUMP_DIR:
-                            try:
-                                img.save(os.path.join(_DUMP_DIR, "%s_p%02d.png" % (
-                                    os.path.splitext(os.path.basename(path))[0], i + 1)))
-                            except Exception:
-                                pass
+                            if _DUMP_DIR:
+                                try:
+                                    canvas.save(os.path.join(_DUMP_DIR, "%s_nup%02d.png" % (
+                                        os.path.splitext(os.path.basename(path))[0], k // nup + 1)))
+                                except Exception:
+                                    pass
+                    else:
+                        for i in this_round:
+                            img = doc.render(i, dpi_use)
+                            pw_pt, ph_pt = doc.page_size(i)
+                            page_landscape = pw_pt > ph_pt
+                            if page_landscape != landscape:
+                                img = img.rotate(90, expand=True)
+                            if img.mode != "RGB":
+                                img = img.convert("RGB")
+                            if orient == "fitwidth":
+                                # 适应一页宽：按页宽缩放定比例，再按页高切片续页
+                                scale = pw / float(img.width)
+                                total_h = max(1, int(round(img.height * scale)))
+                                slices = (total_h + ph - 1) // ph
+                                for s in range(slices):
+                                    top = s * ph
+                                    band_h = min(ph, total_h - top)
+                                    if band_h <= 0:
+                                        break
+                                    st = int(top / scale)
+                                    sb = int((top + band_h) / scale + 0.999999)
+                                    st = max(0, min(img.height - 1, st))
+                                    sb = max(st + 1, min(img.height, sb))
+                                    piece = img.crop((0, st, img.width, sb))
+                                    piece = piece.resize((pw, band_h), Image.LANCZOS)
+                                    dc.StartPage()
+                                    _raw_blit(dc.GetHandleOutput(), piece, 0, 0)
+                                    dc.EndPage()
+                            else:
+                                dc.StartPage()
+                                _blit_fit(dc, img, pw, ph)
+                                dc.EndPage()
+                            if _DUMP_DIR:
+                                try:
+                                    img.save(os.path.join(_DUMP_DIR, "%s_p%02d.png" % (
+                                        os.path.splitext(os.path.basename(path))[0], i + 1)))
+                                except Exception:
+                                    pass
                 finally:
                     dc.EndDoc()
             finally:
                 dc.DeleteDC()
         total_sheets = sum(copies_of(i + 1) for i in keep)
+        skipped_pages = sorted(p for p in per if per[p] == 0 and p not in skip)
         if total_sheets == len(keep) * base:
             note = "已发送 %d 份（%d 页）" % (base, len(keep))
         else:
-            diff = [p for p in sorted(per) if per[p] != base and p not in skip]
+            diff = [p for p in sorted(per) if per[p] != base and per[p] > 0 and p not in skip]
             note = "已发送 %d 张（共 %d 页，按分页份数）" % (total_sheets, len(keep))
             if diff:
                 note = "已发送 %d 张（%s，其余 %d 份）" % (
                     total_sheets,
                     "、".join("第%d页×%d" % (p, per[p]) for p in diff[:4]) + ("…" if len(diff) > 4 else ""),
                     base)
+        if skipped_pages:
+            note += "，只打 %d 页" % len(keep)
+        if nup > 1:
+            note += "，%d合1" % nup
+        if duplex in (2, 3):
+            note += "，双面%s" % ("长边" if duplex == 2 else "短边")
+        elif duplex == 1:
+            note += "，单面"
         if skip:
             note += "，跳过 %d 页空白" % len(skip)
         return note

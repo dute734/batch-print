@@ -568,6 +568,46 @@ def file_kind(path):
     return None
 
 
+def export_sheet_pdf(session, path, sheet_name, out_path, orient="keep"):
+    """把 workbook 里的一个工作表导出成 PDF（打印预览 / 合并导出 / 双面拼版用）"""
+    wb = session.open(path)
+    ws = None
+    need_show = False
+    orig_visible = None
+    try:
+        ws = wb.Worksheets(sheet_name)
+        try:
+            orig_visible = int(ws.Visible)
+        except Exception:
+            orig_visible = None
+        if orig_visible is not None and orig_visible != XL_SHEET_VISIBLE:
+            need_show = True
+            ws.Visible = XL_SHEET_VISIBLE
+        ps = ws.PageSetup
+        if orient == "landscape":
+            ps.Orientation = XL_LANDSCAPE
+        elif orient == "portrait":
+            ps.Orientation = XL_PORTRAIT
+        elif orient == "fitwidth":
+            ps.Zoom = False
+            ps.FitToPagesWide = 1
+            ps.FitToPagesTall = False
+        ws.ExportAsFixedFormat(0, out_path)      # 0 = xlTypePDF
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError("导出 PDF 失败（没有生成文件）")
+        return out_path
+    finally:
+        if need_show and orig_visible is not None and ws is not None:
+            try:
+                ws.Visible = orig_visible
+            except Exception:
+                pass
+        try:
+            wb.Close(SaveChanges=False)
+        except Exception:
+            pass
+
+
 def _print_excel_file(session, printer_name, item, seq, on_event, stop_flag, verify_seconds):
     """打印一个 Excel 文件里的多个工作表，返回最后一个序号"""
     path = item["path"]
@@ -614,6 +654,29 @@ def _print_excel_file(session, printer_name, item, seq, on_event, stop_flag, ver
                     ps.Zoom = False
                     ps.FitToPagesWide = 1
                     ps.FitToPagesTall = False
+                # 双面 / 拼版：WPS 的 PrintOut 传不了这两个参数，
+                # 把这个工作表导出成临时 PDF，走统一的「条带贴图」打印通道（支持双面/拼版）
+                duplex = sheet.get("duplex") or "default"
+                nup = int(sheet.get("nup") or 1)
+                dup_code = {"default": None, "simplex": 1, "long": 2, "short": 3}.get(duplex)
+                if dup_code is not None or nup > 1:
+                    import doc_print
+                    import tempfile
+                    fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bp_x_")
+                    os.close(fd)
+                    try:
+                        ws.ExportAsFixedFormat(0, tmp)
+                        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+                            raise RuntimeError("导出 PDF 失败")
+                        note = doc_print.print_pdf(tmp, copies, "keep", printer_name,
+                                                   duplex=dup_code, nup=nup)
+                    finally:
+                        try:
+                            os.remove(tmp)
+                        except Exception:
+                            pass
+                    on_event({"type": "sheet_ok", "seq": seq, "note": note, "confirmed": True})
+                    continue
                 before = {j["id"] for j in _jobs_on(printer_name)} if verify_seconds else set()
                 pre_ids = set(before)          # 本次提交前队列里已有的任务（等待时排除它们）
                 new_ids = []
@@ -765,8 +828,11 @@ def print_batch(printer_name, items, on_event, stop_flag=None, verify_seconds=0)
                               "sheet": label, "copies": copies, "orientation": mode})
                     try:
                         base_ids = {j["id"] for j in _jobs_on(printer_name)} if verify_seconds else set()
+                        dup_code = {"default": None, "simplex": 1, "long": 2, "short": 3}.get(
+                            sheet.get("duplex") or "default")
                         note = doc_print.print_word(writer, path, copies, mode, item.get("blank_pages"), printer_name,
-                                       page_copies=item.get("page_copies"))
+                                       page_copies=item.get("page_copies"),
+                                       duplex=dup_code, nup=int(sheet.get("nup") or 1))
                         state = "ok"
                         if verify_seconds:
                             hide_print_dialogs()
@@ -811,8 +877,11 @@ def print_batch(printer_name, items, on_event, stop_flag=None, verify_seconds=0)
                               "sheet": label, "copies": copies, "orientation": mode})
                     try:
                         base_ids = {j["id"] for j in _jobs_on(printer_name)} if verify_seconds else set()
+                        dup_code = {"default": None, "simplex": 1, "long": 2, "short": 3}.get(
+                            sheet.get("duplex") or "default")
                         note = doc_print.print_pdf(path, copies, mode, printer_name, blank_pages=item.get("blank_pages"),
-                                      page_copies=item.get("page_copies"))
+                                      page_copies=item.get("page_copies"),
+                                      duplex=dup_code, nup=int(sheet.get("nup") or 1))
                         state = "ok"
                         if verify_seconds:
                             state, wnote = wait_spool_done(

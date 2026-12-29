@@ -3,24 +3,68 @@
 
 打印全程静默，不弹任何窗口，进度只在主界面显示。
 """
+import csv
+import io
+import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QRect, QPoint
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QRect, QPoint, QByteArray
 from PySide6.QtGui import (QColor, QFont, QIcon, QPixmap, QPainter, QLinearGradient,
-                           QBrush, QFontMetrics, QPainterPath, QRadialGradient, QPen)
+                           QBrush, QFontMetrics, QPainterPath, QRadialGradient, QPen,
+                           QKeySequence, QShortcut)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QComboBox, QSpinBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QFileDialog, QListWidget, QListWidgetItem, QAbstractItemView, QTextEdit,
     QFrame, QSizePolicy, QCheckBox, QSplitter, QStyledItemDelegate, QStyle,
-    QGraphicsDropShadowEffect, QSizeGrip, QDialog, QScrollArea,
+    QGraphicsDropShadowEffect, QSizeGrip, QDialog, QScrollArea, QGridLayout,
 )
 
 import doc_print
 import wps_print
+
+APP_NAME = "批量打印"
+APP_VERSION = "1.2.0"
+APP_AUTHOR = "Ima"
+APP_LICENSE = "免费使用 · 禁止商用"
+APP_REPO = "https://github.com/dute734/batch-print"
+
+DISCLAIMER = (
+    "1. 本软件按“现状”提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性。\n"
+    "2. 软件通过本机已安装的 WPS 与打印机驱动发送打印任务，打印结果（份数、方向、页数、纸张、耗材）"
+    "受 WPS 版本、打印机驱动与硬件状态影响，请以实际出纸为准；重要文件打印前请先试打一份。\n"
+    "3. 因使用本软件造成的纸张、耗材浪费、打印错误或数据损失，作者不承担任何直接或间接责任。\n"
+    "4. 本软件与金山办公（WPS）、惠普或其他打印机厂商无任何关联，未获其官方认可或授权；"
+    "相关商标归各自持有人所有。\n"
+    "5. 本软件免费提供，允许自由使用和转发；禁止将本软件或其修改版用于售卖、付费分发，"
+    "禁止去除作者署名后二次发布。"
+)
+
+
+def _appdata_dir():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, APP_NAME)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _prefs_path():
+    return os.path.join(_appdata_dir(), "设置.json")
+
+
+def _records_path():
+    return os.path.join(_appdata_dir(), "打印记录.csv")
+
+
+def _natural_key(text):
+    """文件名自然排序：2 排在 10 前面"""
+    import re
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", text or "")]
 
 
 def _res_path(name):
@@ -36,18 +80,18 @@ SUPPORTED_EXT = EXCEL_EXT + WORD_EXT + PDF_EXT
 KIND_LABEL = {"excel": "Excel", "word": "Word", "pdf": "PDF"}
 
 QSS = """
-QLabel { color: #2c2a3a; font-family: "Microsoft YaHei UI"; background: transparent; }
-QLabel#title { font-size: 17px; font-weight: 700; letter-spacing: 1px; }
-QLabel#sub { color: #9a95b4; font-size: 11px; }
-QLabel#section { font-size: 13px; font-weight: 600; color: #3a3550; }
-QLabel#muted { color: #9a95b4; font-size: 11px; }
+QLabel { color: #2c2a3a; font-family: "Microsoft YaHei UI"; background: transparent; font-size: 13px; }
+QLabel#title { font-size: 18px; font-weight: 700; letter-spacing: 1px; }
+QLabel#sub { color: #5d5978; font-size: 12px; }
+QLabel#section { font-size: 14px; font-weight: 600; color: #3a3550; }
+QLabel#muted { color: #5d5978; font-size: 12px; }
 QLabel#chip {
     background: rgba(255,255,255,0.72); border: 1px solid rgba(255,255,255,0.9);
-    border-radius: 11px; padding: 3px 10px; color: #615d78; font-size: 11px;
+    border-radius: 12px; padding: 4px 11px; color: #474360; font-size: 12px;
 }
 QLabel#badge {
     background: rgba(255,255,255,0.65); border: 1px solid rgba(255,255,255,0.95);
-    border-radius: 12px; padding: 5px 12px; color: #615d78; font-size: 11px;
+    border-radius: 12px; padding: 5px 12px; color: #474360; font-size: 12px;
 }
 
 /* 3D 凸起按钮：上浅下深的渐变 + 立体边 */
@@ -57,7 +101,7 @@ QPushButton {
     border: 1px solid rgba(255,255,255,0.95);
     border-bottom: 2px solid rgba(196,184,226,0.75);
     border-radius: 10px; padding: 6px 14px; color: #3a3550;
-    font-family: "Microsoft YaHei UI"; font-size: 12px;
+    font-family: "Microsoft YaHei UI"; font-size: 13px;
 }
 QPushButton:hover {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -71,18 +115,19 @@ QPushButton:pressed {
     border-bottom: 1px solid rgba(255,255,255,0.9);
     padding-top: 8px; padding-bottom: 4px;
 }
-QPushButton:disabled { color: #b9b4cc; background: rgba(255,255,255,0.55);
+QPushButton:focus { border: 2px solid #6a5cd6; }
+QPushButton:disabled { color: #8a86a3; background: rgba(255,255,255,0.55);
     border-bottom: 2px solid rgba(226,220,240,0.7); }
-QPushButton#ghost { padding: 4px 10px; font-size: 11px; }
+QPushButton#ghost { padding: 5px 12px; font-size: 12px; }
 QPushButton#danger { color: #b93a45; }
 /* ②表格里的三件套（份数/方向/分页）统一成同样大小 */
 QPushButton#cellBtn {
-    padding: 0px 4px; font-size: 12px; border-radius: 9px;
+    padding: 0px 4px; font-size: 13px; border-radius: 10px;
     min-height: 0px; max-height: 999px;
 }
 QComboBox#cellCombo {
-    padding: 0px 6px; font-size: 12px; border-radius: 9px;
-    min-height: 22px; max-height: 22px;
+    padding: 0px 6px; font-size: 13px; border-radius: 10px;
+    min-height: 26px; max-height: 28px;
 }
 QPushButton#primary {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -106,8 +151,11 @@ QPushButton#winBtn, QPushButton#winClose {
     border: 1px solid rgba(255,255,255,0.98);
     border-bottom: 2px solid rgba(190,176,225,0.8);
     border-radius: 9px;
-    color: #7d7897; font-size: 13px; padding: 0px;
-    min-width: 28px; max-width: 28px; min-height: 26px; max-height: 26px;
+    color: #5f5b7a; font-size: 14px; padding: 0px;
+    min-width: 32px; max-width: 32px; min-height: 30px; max-height: 30px;
+}
+QPushButton#winBtn:focus, QPushButton#winClose:focus {
+    border: 2px solid #6a5cd6;
 }
 QPushButton#winBtn:hover {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #f5f0ff);
@@ -129,9 +177,15 @@ QComboBox, QSpinBox {
         stop:0 #ffffff, stop:1 #f4f1fb);
     border: 1px solid rgba(255,255,255,0.95);
     border-bottom: 2px solid rgba(199,188,228,0.7);
-    border-radius: 9px; padding: 3px 8px; font-family: "Microsoft YaHei UI";
-    font-size: 12px; min-height: 20px; max-height: 26px;
+    border-radius: 10px; padding: 4px 9px; font-family: "Microsoft YaHei UI";
+    font-size: 13px; min-height: 22px; max-height: 30px;
 }
+QComboBox:focus, QSpinBox:focus { border: 2px solid #6a5cd6; }
+QCheckBox { color: #2c2a3a; font-size: 13px; spacing: 8px; }
+QCheckBox::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid #a9a2c4; background: #ffffff; }
+QCheckBox::indicator:hover { border-color: #6a5cd6; }
+QCheckBox::indicator:checked { background: #6a5cd6; border: 1.5px solid #6a5cd6; image: url(CHECK_SVG); }
+QCheckBox::indicator:disabled { background: #ece9f3; border-color: #d5d0e2; }
 QComboBox:hover, QSpinBox:hover { border-bottom: 2px solid #b79df0; }
 QComboBox::drop-down { border: none; width: 16px; }
 QComboBox QAbstractItemView {
@@ -153,20 +207,22 @@ QSplitter#mainSplit::handle:hover {
 QTableWidget {
     background: rgba(255,255,255,0.52); border: 1px solid rgba(255,255,255,0.85);
     border-radius: 12px; gridline-color: rgba(210,203,232,0.35);
-    font-family: "Microsoft YaHei UI"; font-size: 12px; color: #2c2a3a;
+    font-family: "Microsoft YaHei UI"; font-size: 13px; color: #2c2a3a;
     selection-background-color: rgba(183,157,240,0.2); outline: none;
 }
-QTableWidget::item { padding: 3px 4px; border: none; }
+QTableWidget:focus { border: 2px solid #6a5cd6; }
+QListWidget#chips:focus { border: 2px solid #6a5cd6; border-radius: 10px; }
+QTableWidget::item { padding: 4px 5px; border: none; }
 QHeaderView::section {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 rgba(255,214,232,0.35), stop:1 rgba(214,206,246,0.35));
-    color: #5f5a78; border: none; border-bottom: 1px solid rgba(255,255,255,0.9);
-    padding: 7px 6px; font-family: "Microsoft YaHei UI"; font-size: 11px; font-weight: 600;
+    color: #474360; border: none; border-bottom: 1px solid rgba(255,255,255,0.9);
+    padding: 8px 6px; font-family: "Microsoft YaHei UI"; font-size: 12px; font-weight: 600;
 }
 QTextEdit#log {
     background: rgba(255,255,255,0.55); border: 1px solid rgba(255,255,255,0.9);
-    border-radius: 10px; color: #6a6580; font-family: Consolas, "Microsoft YaHei UI";
-    font-size: 11px; padding: 4px 6px;
+    border-radius: 10px; color: #4f4b66; font-family: Consolas, "Microsoft YaHei UI";
+    font-size: 12px; padding: 4px 6px;
 }
 QScrollBar:vertical { background: transparent; width: 9px; margin: 2px; }
 QScrollBar::handle:vertical {
@@ -176,6 +232,34 @@ QScrollBar::handle:vertical:hover { background: rgba(150,120,225,0.8); }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0px; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 """
+
+
+def _check_png_url():
+    """用 QImage 画一个白色勾，存成 PNG 给 QSS 的 indicator:checked 用（不依赖 QtSvg）"""
+    try:
+        from PySide6.QtGui import QImage, QPen
+        d = _appdata_dir()
+        os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, "check.png")
+        img = QImage(36, 36, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor("#ffffff"))
+        pen.setWidthF(4.6)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(9, 19, 15, 25)
+        p.drawLine(15, 25, 27, 11)
+        p.end()
+        img.scaled(18, 18, Qt.KeepAspectRatio, Qt.SmoothTransformation).save(f, "PNG")
+        return f.replace("\\", "/")
+    except Exception:
+        return ""
+
+
+QSS = QSS.replace("CHECK_SVG", _check_png_url())
 
 
 # ------------------------------------------------------------------ 背景 / 玻璃壳
@@ -271,7 +355,7 @@ class GlassStepper(QFrame):
         self._max = maximum
         self._value = max(minimum, min(maximum, int(value)))
         self.setObjectName("stepper")
-        self.setFixedHeight(22)
+        self.setFixedHeight(28)
         self.setMinimumWidth(72)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet(
@@ -287,7 +371,7 @@ class GlassStepper(QFrame):
         lay.addWidget(self.minus)
         self.label = QLabel(str(self._value))
         self.label.setAlignment(Qt.AlignCenter)
-        self.label.setStyleSheet("color:#3a3550; font-size:12px; font-weight:600;")
+        self.label.setStyleSheet("color:#3a3550; font-size:13px; font-weight:600;")
         lay.addWidget(self.label, 1)
         self.plus = self._btn("+", lambda: self._step(1))
         lay.addWidget(self.plus)
@@ -295,12 +379,13 @@ class GlassStepper(QFrame):
     def _btn(self, text, slot):
         b = QPushButton(text)
         b.setCursor(Qt.PointingHandCursor)
-        b.setFixedSize(20, 18)
+        b.setFixedSize(24, 22)
         b.setStyleSheet(
-            "QPushButton { border: none; background: transparent; color: #8b87a3;"
-            "  font-size: 13px; font-weight: 600; padding: 0px; border-radius: 6px; }"
-            "QPushButton:hover { background: rgba(183,157,240,0.35); color: #4a4370; }"
-            "QPushButton:pressed { background: rgba(183,157,240,0.55); }")
+            "QPushButton { border: none; background: transparent; color: #5f5b7a;"
+            "  font-size: 14px; font-weight: 600; padding: 0px; border-radius: 7px; }"
+            "QPushButton:hover { background: rgba(183,157,240,0.35); color: #3a3550; }"
+            "QPushButton:pressed { background: rgba(183,157,240,0.55); }"
+            "QPushButton:focus { border: 2px solid #6a5cd6; }")
         b.clicked.connect(slot)
         return b
 
@@ -322,12 +407,13 @@ class GlassStepper(QFrame):
 
 
 class PageCopiesDialog(QDialog):
-    """分页份数：给一份 Word / PDF 的每一页单独设份数（如第 1 页 2 份，其余 1 份）"""
+    """打印设置：双面 / 每张页数（拼版） / 逐页份数（打哪几页、各打几份）"""
 
-    def __init__(self, parent, title, pages, blank_pages, base, overrides):
+    def __init__(self, parent, title, pages, blank_pages, base, overrides,
+                 duplex="default", nup=1, allow_pages=True):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
-        self.setFixedSize(460, 430)
+        self.setFixedSize(460, 560 if allow_pages else 300)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setModal(True)
         self.setStyleSheet(QSS)
@@ -335,6 +421,8 @@ class PageCopiesDialog(QDialog):
         self.blanks = set(int(p) for p in (blank_pages or []))
         self.base = max(1, int(base))
         self.steppers = {}
+        self.checks = {}
+        self.allow_pages = allow_pages
         self._drag = None
 
         outer = QVBoxLayout(self)
@@ -353,7 +441,6 @@ class PageCopiesDialog(QDialog):
         head = QHBoxLayout()
         t = QLabel()
         t.setObjectName("title")
-        # 标题按固定宽度省略，文件名再长也不会把弹窗撑宽
         tf = QFont("Microsoft YaHei UI")
         tf.setPixelSize(17)
         tf.setBold(True)
@@ -366,55 +453,107 @@ class PageCopiesDialog(QDialog):
         head.addWidget(t)
         head.addStretch(1)
         close_btn = WinButton("✕", close=True)
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self.reject)
         head.addWidget(close_btn)
         lay.addLayout(head)
 
-        hint = QLabel("每一页可以单独设份数；空白页不会打印。不设的页按右侧「份数」列的 %d 份打。" % self.base)
-        hint.setObjectName("sub")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        # ---- 双面 / 拼版
+        opt1 = QHBoxLayout()
+        opt1.setSpacing(8)
+        l1 = QLabel("双面打印")
+        l1.setMinimumWidth(72)
+        opt1.addWidget(l1)
+        self.duplex_combo = QComboBox()
+        for label, val in (("打印机默认", "default"), ("单面", "simplex"),
+                           ("双面 · 长边翻页", "long"), ("双面 · 短边翻页", "short")):
+            self.duplex_combo.addItem(label, val)
+        self.duplex_combo.setCurrentIndex(max(0, self.duplex_combo.findData(duplex or "default")))
+        self.duplex_combo.setFixedHeight(30)
+        opt1.addWidget(self.duplex_combo, 1)
+        lay.addLayout(opt1)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        scroll.setMinimumHeight(120)
-        scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        inner = QWidget()
-        inner.setStyleSheet("background: transparent;")
-        v = QVBoxLayout(inner)
-        v.setContentsMargins(0, 0, 6, 0)
-        v.setSpacing(4)
-        for no in self.pages:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            if no in self.blanks:
-                lab = QLabel("第 %d 页　空白页，不打印" % no)
-                lab.setStyleSheet("color:#a49fb8;")
-                row.addWidget(lab, 1)
-            else:
-                lab = QLabel("第 %d 页" % no)
-                row.addWidget(lab, 1)
-                spin = GlassStepper(int(overrides.get(no, self.base)))
-                spin.setFixedWidth(78)
-                self.steppers[no] = spin
-                row.addWidget(spin, 0, Qt.AlignRight)
-            v.addLayout(row)
-        v.addStretch(1)
-        scroll.setWidget(inner)
-        lay.addWidget(scroll, 1)
+        opt2 = QHBoxLayout()
+        opt2.setSpacing(8)
+        l2 = QLabel("每张页数")
+        l2.setMinimumWidth(72)
+        opt2.addWidget(l2)
+        self.nup_combo = QComboBox()
+        for label, val in (("每张 1 页（正常）", 1), ("每张 2 页（2 合 1）", 2),
+                           ("每张 4 页（4 合 1）", 4)):
+            self.nup_combo.addItem(label, val)
+        try:
+            self.nup_combo.setCurrentIndex(max(0, self.nup_combo.findData(int(nup or 1))))
+        except Exception:
+            pass
+        self.nup_combo.setFixedHeight(30)
+        opt2.addWidget(self.nup_combo, 1)
+        lay.addLayout(opt2)
+
+        if not allow_pages:
+            hint = QLabel("Excel 工作表不能逐页设置；双面 / 拼版会先把这张表转成 PDF 再送打印机。")
+            hint.setObjectName("sub")
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+            lay.addStretch(1)
+        else:
+            hint = QLabel("勾选要打的页并设份数；不打勾的页不送打印机。没单独设的页按右侧「份数」列的 %d 份打。" % self.base)
+            hint.setObjectName("sub")
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setStyleSheet("QScrollArea { background: transparent; }")
+            scroll.setMinimumHeight(120)
+            scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            inner = QWidget()
+            inner.setStyleSheet("background: transparent;")
+            v = QVBoxLayout(inner)
+            v.setContentsMargins(0, 0, 6, 0)
+            v.setSpacing(4)
+            for no in self.pages:
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                if no in self.blanks:
+                    chk = QCheckBox("第 %d 页" % no)
+                    chk.setEnabled(False)
+                    chk.setChecked(False)
+                    row.addWidget(chk)
+                    note = QLabel("空白页，不打印")
+                    note.setObjectName("sub")
+                    row.addStretch(1)
+                    row.addWidget(note)
+                else:
+                    cur = int(overrides.get(no, self.base))
+                    chk = QCheckBox("第 %d 页" % no)
+                    chk.setChecked(cur > 0)
+                    chk.setMinimumHeight(28)
+                    self.checks[no] = chk
+                    row.addWidget(chk)
+                    row.addStretch(1)
+                    spin = GlassStepper(max(1, cur) if cur > 0 else max(1, self.base))
+                    spin.setFixedWidth(104)
+                    spin.setFixedHeight(28)
+                    spin.setEnabled(cur > 0)
+                    chk.toggled.connect(spin.setEnabled)
+                    self.steppers[no] = spin
+                    row.addWidget(spin, 0, Qt.AlignRight)
+                v.addLayout(row)
+            v.addStretch(1)
+            scroll.setWidget(inner)
+            lay.addWidget(scroll, 1)
 
         foot = QHBoxLayout()
-        b1 = QPushButton("全部按 %d 份" % self.base)
-        b1.setObjectName("ghost")
-        b1.clicked.connect(lambda: [s.setValue(self.base) for s in self.steppers.values()])
-        foot.addWidget(b1)
-        if self.base != 1:
-            b2 = QPushButton("全部 1 份")
-            b2.setObjectName("ghost")
-            b2.clicked.connect(lambda: [s.setValue(1) for s in self.steppers.values()])
-            foot.addWidget(b2)
+        if allow_pages:
+            b1 = QPushButton("全部按 %d 份" % self.base)
+            b1.setObjectName("ghost")
+            b1.clicked.connect(self._all_base)
+            foot.addWidget(b1)
+            b_all = QPushButton("全选")
+            b_all.setObjectName("ghost")
+            b_all.clicked.connect(lambda: [c.setChecked(True) for c in self.checks.values()])
+            foot.addWidget(b_all)
         foot.addStretch(1)
         ok = QPushButton("确定")
         ok.setObjectName("primary")
@@ -423,10 +562,28 @@ class PageCopiesDialog(QDialog):
         foot.addWidget(ok)
         lay.addLayout(foot)
 
+    def _all_base(self):
+        for no, spin in self.steppers.items():
+            spin.setValue(self.base)
+            if no in self.checks:
+                self.checks[no].setChecked(True)
+
+    def duplex(self):
+        return self.duplex_combo.currentData() or "default"
+
+    def nup(self):
+        try:
+            return int(self.nup_combo.currentData())
+        except Exception:
+            return 1
+
     def result_pages(self):
-        """返回 {页码: 份数}，只保留与基础份数不同的页"""
+        """返回 {页码: 份数}；0 表示这页不打印。只保留与基础份数不同的页"""
         out = {}
         for no, spin in self.steppers.items():
+            if no in self.checks and not self.checks[no].isChecked():
+                out[no] = 0
+                continue
             v = int(spin.value())
             if v != self.base:
                 out[no] = v
@@ -444,6 +601,377 @@ class PageCopiesDialog(QDialog):
 
     def mouseReleaseEvent(self, event):
         self._drag = None
+
+
+class AboutDialog(QDialog):
+    """关于：作者 / 版本 / 许可 / 免责声明"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setFixedSize(540, 470)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(QSS)
+        self._drag = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = AuroraShell()
+        shell._radius = 20
+        outer.addWidget(shell)
+        shell_lay = QVBoxLayout(shell)
+        shell_lay.setContentsMargins(12, 12, 12, 12)
+        sheet = GlassCard()
+        shell_lay.addWidget(sheet)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        t = QLabel("关于 %s" % APP_NAME)
+        t.setObjectName("title")
+        head.addWidget(t)
+        head.addStretch(1)
+        close_btn = WinButton("✕", close=True)
+        close_btn.clicked.connect(self.accept)
+        head.addWidget(close_btn)
+        lay.addLayout(head)
+
+        for k, v in (("版本", "v%s" % APP_VERSION),
+                     ("作者", APP_AUTHOR),
+                     ("许可", APP_LICENSE)):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            kl = QLabel(k)
+            kl.setObjectName("muted")
+            kl.setFixedWidth(48)
+            row.addWidget(kl)
+            vl = QLabel(v)
+            vl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            row.addWidget(vl, 1)
+            lay.addLayout(row)
+
+        dl = QLabel("免责声明与使用条款")
+        dl.setObjectName("section")
+        lay.addWidget(dl)
+        box = QTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText(DISCLAIMER)
+        box.setStyleSheet("QTextEdit { background: rgba(255,255,255,0.72); border: 1px solid rgba(255,255,255,0.95);"
+                          " border-radius: 10px; color: #2c2a3a; font-size: 13px; padding: 6px 8px; }")
+        lay.addWidget(box, 1)
+
+        foot = QHBoxLayout()
+        open_log = QPushButton("打开打印记录")
+        open_log.setObjectName("ghost")
+        open_log.clicked.connect(self._open_records)
+        foot.addWidget(open_log)
+        foot.addStretch(1)
+        ok = QPushButton("关闭")
+        ok.setObjectName("primary")
+        ok.setMinimumWidth(92)
+        ok.clicked.connect(self.accept)
+        foot.addWidget(ok)
+        lay.addLayout(foot)
+
+    def _open_records(self):
+        path = _records_path()
+        if not os.path.exists(path):
+            try:
+                with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                    fh.write("时间,文件,内容,份数,页数,方向,双面,拼版,状态,说明,打印机\r\n")
+            except Exception:
+                pass
+        try:
+            os.startfile(os.path.dirname(path))
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+
+class PreviewWorker(QThread):
+    """把 Word / Excel 导出成临时 PDF 供预览（PDF 直接用原文件）"""
+    ready = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, kind, path, sheet_name="", orient="keep", tmpdir=""):
+        super().__init__()
+        self.kind = kind
+        self.path = path
+        self.sheet_name = sheet_name
+        self.orient = orient
+        self.tmpdir = tmpdir
+
+    def run(self):
+        try:
+            if self.kind == "pdf":
+                self.ready.emit(self.path)
+                return
+            out = os.path.join(self.tmpdir, "preview.pdf")
+            if self.kind == "word":
+                sess = doc_print.WpsWriterSession()
+                try:
+                    o = self.orient if self.orient in ("landscape", "portrait") else None
+                    doc_print.export_word_pdf(sess, self.path, out, orient=o)
+                finally:
+                    sess.quit()
+            else:
+                sess = wps_print.WpsSession()
+                try:
+                    wps_print.export_sheet_pdf(sess, self.path, self.sheet_name, out, orient=self.orient)
+                finally:
+                    sess.quit()
+            self.ready.emit(out)
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+
+
+class PreviewDialog(QDialog):
+    """打印预览：每页缩略图"""
+
+    THUMB_W = 210
+    MAX_PAGES = 60
+
+    def __init__(self, parent, title, kind, path, sheet_name="", orient="keep"):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setFixedSize(860, 660)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(QSS)
+        self._drag = None
+        self._tmpdir = tempfile.mkdtemp(prefix="bp_prev_")
+        self._worker = None
+        self._pdf = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = AuroraShell()
+        shell._radius = 20
+        outer.addWidget(shell)
+        shell_lay = QVBoxLayout(shell)
+        shell_lay.setContentsMargins(12, 12, 12, 12)
+        sheet = GlassCard()
+        shell_lay.addWidget(sheet)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        self.title_label = QLabel()
+        self.title_label.setObjectName("title")
+        tf = QFont("Microsoft YaHei UI")
+        tf.setPixelSize(17)
+        tf.setBold(True)
+        tf.setLetterSpacing(QFont.AbsoluteSpacing, 1.0)
+        fm = QFontMetrics(tf)
+        self.title_label.setFixedWidth(700)
+        self.title_label.setFont(tf)
+        self.title_label.setText(fm.elidedText(title, Qt.ElideMiddle, 700))
+        self.title_label.setToolTip(title)
+        head.addWidget(self.title_label)
+        head.addStretch(1)
+        close_btn = WinButton("✕", close=True)
+        close_btn.clicked.connect(self.accept)
+        head.addWidget(close_btn)
+        lay.addLayout(head)
+
+        self.hint = QLabel("正在生成预览…")
+        self.hint.setObjectName("sub")
+        lay.addWidget(self.hint)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        self._inner = QWidget()
+        self._inner.setStyleSheet("background: transparent;")
+        self._grid = QGridLayout(self._inner)
+        self._grid.setContentsMargins(4, 4, 4, 4)
+        self._grid.setSpacing(14)
+        self._grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.scroll.setWidget(self._inner)
+        lay.addWidget(self.scroll, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        ok = QPushButton("关闭")
+        ok.setObjectName("primary")
+        ok.setMinimumWidth(92)
+        ok.clicked.connect(self.accept)
+        foot.addWidget(ok)
+        lay.addLayout(foot)
+
+        self._worker = PreviewWorker(kind, path, sheet_name, orient, self._tmpdir)
+        self._worker.ready.connect(self._on_ready)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    def _on_failed(self, msg):
+        self.hint.setText("预览失败：%s" % msg)
+
+    def _on_ready(self, pdf_path):
+        try:
+            import pypdfium2 as pdfium
+            doc = pdfium.PdfDocument(pdf_path)
+        except Exception as e:  # noqa: BLE001
+            self.hint.setText("预览失败：%s" % e)
+            return
+        self._pdf = doc
+        n = len(doc)
+        show = min(n, self.MAX_PAGES)
+        cols = 3
+        for i in range(show):
+            try:
+                page = doc[i]
+                w_pt, h_pt = page.get_size()
+                scale = self.THUMB_W / float(w_pt or 1)
+                pil = page.render(scale=scale).to_pil().convert("RGB")
+            except Exception:
+                pil = None
+            if pil is not None:
+                img = pil.convert("RGB")
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                pm = QPixmap()
+                pm.loadFromData(buf.getvalue(), "PNG")
+                lab_img = QLabel()
+                lab_img.setPixmap(pm)
+                lab_img.setStyleSheet("background: white; border: 1px solid rgba(170,160,200,0.55); border-radius: 4px;")
+                cap = QLabel("第 %d 页" % (i + 1))
+                cap.setAlignment(Qt.AlignCenter)
+                cap.setObjectName("sub")
+                cell = QVBoxLayout()
+                cell.setSpacing(3)
+                cell.addWidget(lab_img, 0, Qt.AlignHCenter)
+                cell.addWidget(cap)
+                box = QWidget()
+                box.setLayout(cell)
+                self._grid.addWidget(box, i // cols, i % cols)
+        if n > show:
+            self.hint.setText("共 %d 页，这里显示前 %d 页" % (n, show))
+        else:
+            self.hint.setText("共 %d 页（缩略图仅供核对内容，实际以打印为准）" % n)
+
+    def closeEvent(self, event):
+        self._cleanup()
+        super().closeEvent(event)
+
+    def done(self, r):
+        self._cleanup()
+        super().done(r)
+
+    def _cleanup(self):
+        try:
+            if self._pdf is not None:
+                self._pdf.close()
+                self._pdf = None
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+
+class MergeWorker(QThread):
+    """把勾选的内容合并导出成一个 PDF"""
+    progress = Signal(str)
+    done = Signal(str, int)
+    failed = Signal(str)
+
+    def __init__(self, sources, out_path):
+        super().__init__()
+        self.sources = sources      # [{"kind","path","sheet","orient","name"}]
+        self.out_path = out_path
+        self._tmpdir = tempfile.mkdtemp(prefix="bp_merge_")
+
+    def run(self):
+        import pypdfium2 as pdfium
+        try:
+            parts = []
+            excel_sess = None
+            word_sess = None
+            try:
+                for idx, src in enumerate(self.sources, 1):
+                    kind = src["kind"]
+                    self.progress.emit("正在导出 %d/%d：%s" % (idx, len(self.sources), src.get("name") or ""))
+                    if kind == "pdf":
+                        parts.append(src["path"])
+                    elif kind == "word":
+                        if word_sess is None:
+                            word_sess = doc_print.WpsWriterSession()
+                        out = os.path.join(self._tmpdir, "w%03d.pdf" % idx)
+                        o = src.get("orient")
+                        doc_print.export_word_pdf(word_sess, src["path"], out,
+                                                  orient=o if o in ("landscape", "portrait") else None)
+                        parts.append(out)
+                    elif kind == "excel":
+                        if excel_sess is None:
+                            excel_sess = wps_print.WpsSession()
+                        out = os.path.join(self._tmpdir, "x%03d.pdf" % idx)
+                        wps_print.export_sheet_pdf(excel_sess, src["path"], src["sheet"], out,
+                                                   orient=src.get("orient") or "keep")
+                        parts.append(out)
+            finally:
+                try:
+                    if word_sess is not None:
+                        word_sess.quit()
+                except Exception:
+                    pass
+                try:
+                    if excel_sess is not None:
+                        excel_sess.quit()
+                except Exception:
+                    pass
+            self.progress.emit("正在合并 PDF…")
+            dst = pdfium.PdfDocument.new()
+            total = 0
+            for pth in parts:
+                sdoc = pdfium.PdfDocument(pth)
+                try:
+                    n = len(sdoc)
+                    if n:
+                        dst.import_pages(sdoc, list(range(n)))
+                        total += n
+                finally:
+                    sdoc.close()
+            dst.save(self.out_path)
+            try:
+                dst.close()
+            except Exception:
+                pass
+            self.done.emit(self.out_path, total)
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+        finally:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
 
 
 class TitleBar(QFrame):
@@ -669,10 +1197,16 @@ class MainWindow(QMainWindow):
         self.print_seq_keys = {}  # 打印序号 -> (fid, sheet)
         self.print_state = {}    # (fid, sheet) -> (状态, 说明)
         self.split_manual = False
+        self.prefs = self._load_prefs()
+        self._failed_keys = set()
+        self.merge_worker = None
+        self.preview_dlg = None
 
         self._build_ui()
         self._load_printers()
         self._load_wps_badge()
+        self._restore_ui()
+        self._install_shortcuts()
 
         # 队列只读轮询：每 2 秒扫一次打印队列，只显示“还有几项在排队”，不阻塞发送流程
         self.queue_timer = QTimer(self)
@@ -700,6 +1234,72 @@ class MainWindow(QMainWindow):
             self.queue_chip.setText("排队 %d 项" % n)
             self.queue_chip.setStyleSheet("color:#9a6a16;font-weight:600;")
             self.queue_chip.setToolTip("还有 %d 个任务、约 %d 页在队列里（只读统计，不影响新任务发送）" % (n, pages))
+
+    # ---------- 偏好设置（记住窗口 / 打印机 / 每个文件上次的设置）
+    def _load_prefs(self):
+        try:
+            with open(_prefs_path(), "r", encoding="utf-8") as fh:
+                return json.load(fh) or {}
+        except Exception:
+            return {}
+
+    def _pref_entry(self, path):
+        return ((self.prefs or {}).get("files") or {}).get(os.path.normcase(path)) or {}
+
+    def _save_prefs(self):
+        try:
+            files = {}
+            for f in self.files:
+                key = os.path.normcase(f["path"])
+                sheets = {}
+                for name, st in (self.settings.get(f["id"]) or {}).items():
+                    sheets[name] = {k: st.get(k) for k in ("print", "copies", "orient", "duplex", "nup")}
+                entry = {"sheets": sheets}
+                if f.get("page_copies"):
+                    entry["page_copies"] = {str(k): int(v) for k, v in f["page_copies"].items()}
+                files[key] = entry
+            prefs = dict(self.prefs or {})
+            prefs["files"] = files
+            prefs["printer"] = self.printer_combo.currentData()
+            prefs["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            try:
+                prefs["split"] = [int(x) for x in self.main_split.sizes()]
+            except Exception:
+                pass
+            with open(_prefs_path(), "w", encoding="utf-8") as fh:
+                json.dump(prefs, fh, ensure_ascii=False, indent=1)
+            self.prefs = prefs
+        except Exception:
+            pass
+
+    def _restore_ui(self):
+        try:
+            g = (self.prefs or {}).get("geometry")
+            if g:
+                self.restoreGeometry(QByteArray.fromBase64(g.encode("ascii")))
+        except Exception:
+            pass
+        try:
+            sizes = (self.prefs or {}).get("split")
+            if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(x, int) for x in sizes):
+                self.split_manual = True
+                self.main_split.setSizes(sizes)
+        except Exception:
+            pass
+        try:
+            name = (self.prefs or {}).get("printer")
+            if name:
+                idx = self.printer_combo.findData(name)
+                if idx >= 0:
+                    self.printer_combo.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+    def _install_shortcuts(self):
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._add_files)
+        QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=self._add_folder)
+        QShortcut(QKeySequence("Ctrl+P"), self, activated=self._start_print)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._sort_by_name)
 
     # ---------- UI 构建
     def _build_ui(self):
@@ -773,7 +1373,9 @@ class MainWindow(QMainWindow):
         h1.addStretch(1)
         for text, slot in (("添加文件", self._add_files),
                            ("添加文件夹", self._add_folder),
-                           ("删除选中", self._delete_selected)):
+                           ("删除选中", self._delete_selected),
+                           ("按名称排序", self._sort_by_name),
+                           ("合并导出 PDF", self._merge_export_pdf)):
             b = QPushButton(text)
             b.setObjectName("ghost")
             b.clicked.connect(slot)
@@ -823,6 +1425,12 @@ class MainWindow(QMainWindow):
             b3.setObjectName("ghost")
             b3.clicked.connect(lambda _=False, v=val: self._toggle_all(v))
             h2.addWidget(b3)
+        self.retry_btn = QPushButton("重试失败项")
+        self.retry_btn.setObjectName("ghost")
+        self.retry_btn.setVisible(False)
+        self.retry_btn.setToolTip("只把上次状态是「失败」的那几项重新发一遍")
+        self.retry_btn.clicked.connect(self._retry_failed)
+        h2.addWidget(self.retry_btn)
         self.stop_btn = QPushButton("中止")
         self.stop_btn.setObjectName("danger")
         self.stop_btn.setVisible(False)
@@ -838,20 +1446,20 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("muted")
         v2.addLayout(h2)
 
-        self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(["打印", "文件", "内容", "页数", "状态", "份数", "方向", "分页"])
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels(["打印", "文件", "内容", "页数", "状态", "份数", "方向", "设置", "预览"])
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.verticalHeader().setDefaultSectionSize(40)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.setShowGrid(False)
         self.table.setIconSize(QSize(14, 14))
         hdr = self.table.horizontalHeader()
-        for i in (0, 3, 4, 5, 6, 7):
+        for i in (0, 3, 4, 5, 6, 7, 8):
             hdr.setSectionResizeMode(i, QHeaderView.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.Interactive)
         hdr.setSectionResizeMode(2, QHeaderView.Stretch)
         hdr.setDefaultAlignment(Qt.AlignCenter)
-        for c in (0, 3, 4, 5, 6, 7):
+        for c in (0, 3, 4, 5, 6, 7, 8):
             it = self.table.horizontalHeaderItem(c)
             if it is not None:
                 it.setTextAlignment(Qt.AlignCenter)
@@ -859,9 +1467,10 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(1, 230)
         self.table.setColumnWidth(3, 56)
         self.table.setColumnWidth(4, 150)
-        self.table.setColumnWidth(5, 104)
-        self.table.setColumnWidth(6, 104)
-        self.table.setColumnWidth(7, 104)
+        self.table.setColumnWidth(5, 112)
+        self.table.setColumnWidth(6, 112)
+        self.table.setColumnWidth(7, 136)
+        self.table.setColumnWidth(8, 64)
         self.table.itemChanged.connect(self._on_item_changed)
         v2.addWidget(self.table, 1)
 
@@ -874,6 +1483,15 @@ class MainWindow(QMainWindow):
         foot.setSpacing(8)
         foot.addWidget(self.status_label, 0, Qt.AlignLeft | Qt.AlignVCenter)
         foot.addStretch(1)
+        self.foot_about = QPushButton("关于")
+        self.foot_about.setObjectName("ghost")
+        self.foot_about.clicked.connect(self._show_about)
+        foot.addWidget(self.foot_about, 0, Qt.AlignRight)
+        self.foot_log = QPushButton("打印记录")
+        self.foot_log.setObjectName("ghost")
+        self.foot_log.setToolTip("打开打印记录 CSV（在资源管理器中定位）")
+        self.foot_log.clicked.connect(self._open_records)
+        foot.addWidget(self.foot_log, 0, Qt.AlignRight)
         foot.addWidget(self.log_toggle, 0, Qt.AlignRight)
         v2.addLayout(foot)
         self.log = QTextEdit()
@@ -915,6 +1533,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """关窗前把后台线程收干净，避免退出时崩"""
+        try:
+            self._save_prefs()
+        except Exception:
+            pass
         try:
             if self.print_worker is not None and self.print_worker.isRunning():
                 self.print_worker.stop_flag.set()
@@ -1213,16 +1835,86 @@ class MainWindow(QMainWindow):
         self._rebuild_table()
 
     # ---------- 工作表表
+    DUPLEX_LABEL = {"long": "双面·长边", "short": "双面·短边", "simplex": "单面"}
+    ORIENT_LABEL = {"keep": "原样", "landscape": "横向", "portrait": "纵向", "fitwidth": "适应一页宽"}
+
+    def _settings_label(self, f, st):
+        parts = []
+        per = f.get("page_copies") or {}
+        kind = f.get("kind")
+        if per and kind in ("word", "pdf"):
+            zeros = [k for k, v in per.items() if int(v) == 0]
+            if zeros:
+                parts.append("跳过%d页" % len(zeros))
+            pos = {k: v for k, v in per.items() if int(v) > 0}
+            if len(pos) == 1:
+                k0 = next(iter(pos))
+                parts.append("第%d页×%d" % (k0, int(pos[k0])))
+            elif len(pos) > 1:
+                parts.append("%d页单独" % len(pos))
+        dup = st.get("duplex", "default")
+        if dup in self.DUPLEX_LABEL:
+            parts.append(self.DUPLEX_LABEL[dup])
+        try:
+            nup = int(st.get("nup") or 1)
+        except Exception:
+            nup = 1
+        if nup > 1:
+            parts.append("%d合1" % nup)
+        if not parts:
+            return "打印设置"
+        label = " ".join(parts)
+        fnt = QFont("Microsoft YaHei UI")
+        fnt.setPixelSize(12)
+        if QFontMetrics(fnt).horizontalAdvance(label) > 118:
+            return "已自定义"
+        return label
+
     def _rebuild_table(self):
         rows = []
         for f in self.files:
             if not f["inspected"] or f["error"]:
                 continue
+            saved = self._pref_entry(f["path"])
+            if f.get("kind") in ("word", "pdf") and f["sheets"] and not f.get("_pref_done"):
+                f["_pref_done"] = True
+                if not f.get("page_copies") and saved.get("page_copies"):
+                    total = int(f["sheets"][0].get("pages") or 0)
+                    pc = {}
+                    for k, v in saved["page_copies"].items():
+                        try:
+                            kk = int(k)
+                        except Exception:
+                            continue
+                        if 1 <= kk <= total:
+                            pc[kk] = max(0, int(v))
+                    if pc:
+                        f["page_copies"] = pc
             for s in f["sheets"]:
                 default_on = (s.get("visible") not in ("隐藏", "深度隐藏")
                               and not s.get("blank"))
-                st = self.settings.setdefault(f["id"], {}).setdefault(
-                    s["name"], {"print": default_on, "copies": 1, "orient": "keep"})
+                smap = self.settings.setdefault(f["id"], {})
+                if s["name"] not in smap:
+                    st = {"print": default_on, "copies": 1, "orient": "keep",
+                          "duplex": "default", "nup": 1}
+                    prev = (saved.get("sheets") or {}).get(s["name"])
+                    if isinstance(prev, dict):
+                        try:
+                            st["copies"] = max(1, int(prev.get("copies", 1)))
+                        except Exception:
+                            pass
+                        if prev.get("orient") in self.ORIENT_LABEL:
+                            st["orient"] = prev["orient"]
+                        if prev.get("duplex") in ("default", "simplex", "long", "short"):
+                            st["duplex"] = prev["duplex"]
+                        try:
+                            nv = int(prev.get("nup", 1))
+                            if nv in (1, 2, 4):
+                                st["nup"] = nv
+                        except Exception:
+                            pass
+                    smap[s["name"]] = st
+                st = smap[s["name"]]
                 rows.append((f, s, st))
         self.table.blockSignals(True)
         self.table.setRowCount(len(rows))
@@ -1245,25 +1937,25 @@ class MainWindow(QMainWindow):
             if s.get("visible") in ("隐藏", "深度隐藏"):
                 content += "（隐藏）"
             blanks = f.get("blank_pages") or []
+            per = f.get("page_copies") or {}
             if blanks and f.get("kind") in ("word", "pdf"):
                 content += "（跳过 %d 页空白）" % len(blanks)
             content_item = QTableWidgetItem(content)
             content_item.setToolTip(s.get("note") or "")
             self.table.setItem(i, 2, content_item)
             pages = s["pages"]
-            per = f.get("page_copies") or {}
-            if pages is not None and blanks and f.get("kind") in ("word", "pdf"):
-                real = max(0, int(pages) - len(blanks))
-                pages = "%d→%d" % (pages, real)
-            if pages is not None and per and f.get("kind") in ("word", "pdf"):
+            pages_tip = ""
+            if pages is not None and f.get("kind") in ("word", "pdf"):
                 blankset = set(int(p) for p in blanks)
-                base_c = int(st.get("copies", 1))
-                sent = sum(int(per.get(p, base_c))
-                           for p in range(1, int(s["pages"]) + 1) if p not in blankset)
-                pages = "%d→%d" % (s["pages"], sent)
-                pages_tip = "共 %d 页，按分页份数实际送 %d 张" % (s["pages"], sent)
-            else:
-                pages_tip = ""
+                if per:
+                    base_c = int(st.get("copies", 1))
+                    sent = sum(int(per.get(p, base_c))
+                               for p in range(1, int(s["pages"]) + 1) if p not in blankset)
+                    pages = "%d→%d" % (s["pages"], sent)
+                    pages_tip = "共 %d 页，按分页份数实际送 %d 个页面" % (s["pages"], sent)
+                elif blanks:
+                    real = max(0, int(pages) - len(blankset))
+                    pages = "%d→%d" % (pages, real)
             pages = "—" if pages is None else str(pages)
             pages_item = QTableWidgetItem(pages)
             pages_item.setTextAlignment(Qt.AlignCenter)
@@ -1272,7 +1964,7 @@ class MainWindow(QMainWindow):
             self.table.setItem(i, 3, pages_item)
             self.table.setItem(i, 4, QTableWidgetItem(""))
             spin = GlassStepper(int(st["copies"]))
-            spin.setFixedSize(96, 26)
+            spin.setFixedSize(104, 30)
             spin.valueChanged.connect(lambda v, r=i: self._set_cell(r, "copies", v))
             self.table.setCellWidget(i, 5, spin)
             combo = QComboBox()
@@ -1282,28 +1974,24 @@ class MainWindow(QMainWindow):
                 combo.addItem(label, val)
             idx = combo.findData(st["orient"])
             combo.setCurrentIndex(max(0, idx))
-            combo.setFixedSize(96, 26)
+            combo.setFixedSize(104, 30)
             combo.currentIndexChanged.connect(
                 lambda _i, r=i, c=combo: self._set_cell(r, "orient", c.currentData()))
             self.table.setCellWidget(i, 6, combo)
-            if f.get("kind") in ("word", "pdf") and s["pages"]:
-                per = f.get("page_copies") or {}
-                label = "分页设置" if not per else "%d 页单独" % len(per)
-                if per:
-                    first = min(per)
-                    label = "第%d页×%d" % (first, per[first]) if len(per) == 1 else "%d 页单独" % len(per)
-                btn = QPushButton(label)
-                btn.setObjectName("cellBtn")
-                btn.setCursor(Qt.PointingHandCursor)
-                btn.setFixedSize(96, 26)
-                btn.setToolTip("给这份文件的每一页单独设份数（如第 1 页 2 份，其余 1 份）")
-                btn.clicked.connect(lambda _=False, ff=f, ss=s: self._edit_page_copies(ff, ss))
-                self.table.setCellWidget(i, 7, btn)
-            else:
-                ti = QTableWidgetItem("—")
-                ti.setTextAlignment(Qt.AlignCenter)
-                ti.setForeground(QColor("#b3aec4"))
-                self.table.setItem(i, 7, ti)
+            btn = QPushButton(self._settings_label(f, st))
+            btn.setObjectName("cellBtn")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedSize(104, 30)
+            btn.setToolTip("打印设置：逐页份数 / 双面 / 每张多页（Excel 工作表只支持双面与拼版）")
+            btn.clicked.connect(lambda _=False, ff=f, ss=s: self._edit_page_copies(ff, ss))
+            self.table.setCellWidget(i, 7, btn)
+            pbtn = QPushButton("预览")
+            pbtn.setObjectName("cellBtn")
+            pbtn.setCursor(Qt.PointingHandCursor)
+            pbtn.setFixedSize(56, 30)
+            pbtn.setToolTip("打印前先看一眼这一项的内容")
+            pbtn.clicked.connect(lambda _=False, idx=f["id"], ss=s["name"]: self._on_preview(idx, ss))
+            self.table.setCellWidget(i, 8, pbtn)
             if key not in self.print_state:
                 self.print_state[key] = ("待打印", "")
             self._paint_status(i, key)
@@ -1365,6 +2053,7 @@ class MainWindow(QMainWindow):
             return
         self.settings[fid][sheet][key] = value
         self._update_summary()
+        self._save_prefs()
 
     def _apply_all(self, kind, value=None):
         """统一设置（界面上不再放这一排按钮，保留接口给自检/批量操作）"""
@@ -1377,21 +2066,48 @@ class MainWindow(QMainWindow):
         self._rebuild_table()
 
     def _edit_page_copies(self, f, s):
-        """打开分页份数窗口：第 1 页 2 份、其余 1 份这种需求在这里设"""
+        """打印设置窗口：逐页份数（仅 Word/PDF）+ 双面 + 每张页数"""
+        kind = f.get("kind", "excel")
         total = int(s["pages"] or 0)
-        if total <= 0:
-            return
+        allow_pages = kind in ("word", "pdf") and total > 0
         st = self.settings.get(f["id"], {}).get(s["name"], {})
         base = int(st.get("copies", 1))
         overrides = f.get("page_copies") or {}
-        dlg = PageCopiesDialog(self, "分页份数 · %s" % f["name"],
-                               range(1, total + 1), f.get("blank_pages") or [], base, overrides)
+        title = "打印设置 · %s" % f["name"]
+        dlg = PageCopiesDialog(self, title,
+                               range(1, total + 1) if allow_pages else [],
+                               f.get("blank_pages") or [] if allow_pages else [],
+                               base, overrides if allow_pages else {},
+                               duplex=st.get("duplex", "default"),
+                               nup=int(st.get("nup") or 1),
+                               allow_pages=allow_pages)
         dlg.move(self.geometry().center() - dlg.rect().center())
         if dlg.exec() == QDialog.Accepted:
-            f["page_copies"] = dlg.result_pages()
+            st["duplex"] = dlg.duplex()
+            st["nup"] = dlg.nup()
+            if allow_pages:
+                f["page_copies"] = dlg.result_pages()
             self._rebuild_table()
             self._refresh_file_list()
             self._update_summary()
+            self._save_prefs()
+
+    def _on_preview(self, fid, sheet_name):
+        f = next((x for x in self.files if x["id"] == fid), None)
+        if not f:
+            return
+        s = next((x for x in f["sheets"] if x["name"] == sheet_name), None)
+        if not s:
+            return
+        st = self.settings.get(fid, {}).get(sheet_name, {})
+        orient = st.get("orient", "keep")
+        dlg = PreviewDialog(self, "%s · %s" % (f["name"], sheet_name),
+                            f.get("kind", "excel"), f["path"],
+                            sheet_name=sheet_name, orient=orient)
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        self.preview_dlg = dlg
+        dlg.exec()
+        self.preview_dlg = None
 
     def _page_copies_of(self, f):
         return f.get("page_copies") or {}
@@ -1402,73 +2118,80 @@ class MainWindow(QMainWindow):
                 st["print"] = on
         self._rebuild_table()
         self._refresh_file_list()
+        self._save_prefs()
 
     def _update_summary(self):
-        sheets = copies = pages = 0
-        for fid, sheet_map in self.settings.items():
-            f = next((x for x in self.files if x["id"] == fid), None)
-            if not f:
-                continue
+        sheets = copies = papers = 0
+        for f in self.files:
+            smap = self.settings.get(f["id"], {})
+            kind = f.get("kind")
+            per = f.get("page_copies") or {}
+            blanks = set(int(p) for p in (f.get("blank_pages") or ()))
             for s in f["sheets"]:
-                st = sheet_map.get(s["name"])
+                st = smap.get(s["name"])
                 if not st or not st["print"]:
                     continue
                 sheets += 1
-                copies += st["copies"]
-                pages += (s["pages"] or 0) * st["copies"]
-        # 有空白页被跳过的文件，按实际要打的页数算
-        for f in self.files:
-            if f.get("kind") in ("word", "pdf") and f.get("blank_pages"):
-                for s in f["sheets"]:
-                    st = self.settings.get(f["id"], {}).get(s["name"])
-                    if st and st["print"]:
-                        pages -= min(len(f["blank_pages"]), s["pages"] or 0) * st["copies"]
-        # 分页份数：把每页按各自份数重算（覆盖上面的平均算法）
-        for f in self.files:
-            per = f.get("page_copies") or {}
-            if not per:
-                continue
-            for s in f["sheets"]:
-                st = self.settings.get(f["id"], {}).get(s["name"])
-                if not st or not st["print"] or not s["pages"]:
-                    continue
-                base = st["copies"]
-                blanks = set(f.get("blank_pages") or ())
-                total = 0
-                for p in range(1, int(s["pages"]) + 1):
-                    if p in blanks:
-                        continue
-                    total += int(per.get(p, base))
-                real_pages = max(0, int(s["pages"]) - len(
-                    [p for p in blanks if 1 <= int(p) <= int(s["pages"])]))
-                pages += total - real_pages * base
+                base = max(1, int(st.get("copies", 1)))
+                copies += base
+                total_pages = int(s["pages"] or 0)
+                if kind in ("word", "pdf") and total_pages > 0:
+                    sent = 0
+                    for p in range(1, total_pages + 1):
+                        if p in blanks:
+                            continue
+                        sent += int(per.get(p, base))
+                else:
+                    sent = total_pages * base
+                try:
+                    nup = max(1, int(st.get("nup") or 1))
+                except Exception:
+                    nup = 1
+                paper = (sent + nup - 1) // nup if sent else 0
+                if st.get("duplex") in ("long", "short"):
+                    paper = (paper + 1) // 2
+                papers += paper
         self.stat_line.setText("已选 %d · 份数 %d · 页数 %s" % (
-            sheets, copies, pages if pages else "—"))
+            sheets, copies, papers if papers else "—"))
 
     # ---------- 打印
-    def _build_items(self):
+    def _build_items(self, only_keys=None):
         items = []
         for f in self.files:
-            sheets = [s for s in f["sheets"]
-                      if self.settings.get(f["id"], {}).get(s["name"], {}).get("print")]
+            smap = self.settings.get(f["id"], {})
+            sheets = []
+            for s in f["sheets"]:
+                key = (f["id"], s["name"])
+                if only_keys is not None and key not in only_keys:
+                    continue
+                st = smap.get(s["name"], {})
+                if not st.get("print"):
+                    continue
+                sheets.append({"name": s["name"],
+                               "copies": int(st["copies"]),
+                               "orientation": st["orient"],
+                               "duplex": st.get("duplex", "default"),
+                               "nup": int(st.get("nup") or 1)})
             if not sheets:
                 continue
             items.append({
                 "path": f["path"],
                 "kind": f.get("kind", "excel"),
                 "fid": f["id"],
+                "name": f.get("name", ""),
                 "blank_pages": f.get("blank_pages") or [],
                 "page_copies": f.get("page_copies") or {},
-                "sheets": [{"name": s["name"],
-                            "copies": self.settings[f["id"]][s["name"]]["copies"],
-                            "orientation": self.settings[f["id"]][s["name"]]["orient"]}
-                           for s in sheets],
+                "sheets": sheets,
             })
         return items
 
-    def _start_print(self):
+    def _start_print(self, only_keys=None):
+        if not isinstance(only_keys, (set, frozenset, list, tuple)):
+            only_keys = None
+        if self.print_worker is not None and self.print_worker.isRunning():
+            return
         printer = self.printer_combo.currentData()
-        items = self._build_items()
+        items = self._build_items(only_keys)
         if not printer:
             self.status_label.setText("请先选择打印机")
             return
@@ -1478,11 +2201,16 @@ class MainWindow(QMainWindow):
         total = sum(len(i["sheets"]) for i in items)
         # 建立「打印序号 -> 表格行」映射，让状态列实时变化
         self.print_seq_keys = {}
+        self._print_meta = {}
         seq = 0
         for it in items:
             for sh in it["sheets"]:
                 seq += 1
-                self.print_seq_keys[seq] = (it.get("fid"), sh["name"])
+                key = (it.get("fid"), sh["name"])
+                self.print_seq_keys[seq] = key
+                ff = next((x for x in self.files if x["id"] == it.get("fid")), None)
+                ss = next((x for x in (ff["sheets"] if ff else []) if x["name"] == sh["name"]), None)
+                self._print_meta[key] = (it, sh, ss)
         for it in items:
             for sh in it["sheets"]:
                 key = (it.get("fid"), sh["name"])
@@ -1490,6 +2218,10 @@ class MainWindow(QMainWindow):
                 row = self.status_rows.get(key)
                 if row is not None:
                     self._paint_status(row, key)
+        self._failed_keys = set()
+        self._rec = {}
+        self._rec_order = []
+        self.retry_btn.setVisible(False)
         self.log.clear()
         self.print_btn.setEnabled(False)
         self.stop_btn.setVisible(True)
@@ -1498,9 +2230,21 @@ class MainWindow(QMainWindow):
         self.status_label.setText("正在发送 · 0/%d" % total)
         self.print_btn.setText("发送中…")
         self._append_log("开始打印，共 %d 项" % total)
+        self._save_prefs()
         self.print_worker = PrintWorker(printer, items)
         self.print_worker.event.connect(self._on_print_event)
         self.print_worker.start()
+
+    def _retry_failed(self):
+        keys = set(self._failed_keys)
+        if not keys:
+            return
+        for fid, name in keys:
+            smap = self.settings.get(fid)
+            if smap and name in smap:
+                smap[name]["print"] = True
+        self._rebuild_table()
+        self._start_print(only_keys=keys)
 
     def _stop_print(self):
         if self.print_worker:
@@ -1517,6 +2261,22 @@ class MainWindow(QMainWindow):
             key = self.print_seq_keys.get(ev.get("seq"))
             if key:
                 self._set_status(key, "正在发送", "%d 份 · 正在送往打印机" % ev.get("copies", 1))
+                meta = (getattr(self, "_print_meta", {}) or {}).get(key)
+                it, sh, ss = meta if meta else ({}, {}, None)
+                self._rec[key] = {
+                    "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "文件": ev.get("file") or it.get("name", ""),
+                    "内容": ev.get("sheet", ""),
+                    "份数": ev.get("copies", sh.get("copies", 1)),
+                    "页数": self._sent_pages(it, sh, ss),
+                    "方向": self.ORIENT_LABEL.get(sh.get("orientation", "keep"), sh.get("orientation", "")),
+                    "双面": {"default": "打印机默认", "simplex": "单面", "long": "双面·长边", "short": "双面·短边"}.get(sh.get("duplex", "default"), sh.get("duplex", "")),
+                    "拼版": ("%d合1" % sh.get("nup")) if int(sh.get("nup") or 1) > 1 else "1页/张",
+                    "状态": "正在发送",
+                    "说明": "",
+                    "打印机": self.printer_combo.currentData() or "",
+                }
+                self._rec_order.append(key)
             self.status_label.setText("正在发送 · 第 %d/%d 项：%s %s" % (
                 ev.get("seq", 0), getattr(self, "_total_print", 0),
                 ev.get("file", ""), ev.get("sheet", "")))
@@ -1536,8 +2296,18 @@ class MainWindow(QMainWindow):
                     state = "已发送"
                     self._set_status(key, state, ev.get("note", ""))
                     self._printed = getattr(self, "_printed", 0) + 1
+                    r = (getattr(self, "_rec", {}) or {}).get(key)
+                    if r is not None:
+                        r["状态"] = "已发送"
+                        r["说明"] = ev.get("note", "")
+                        r["页数"] = ev.get("pages", "")
                 else:
                     self._set_status(key, "失败", ev.get("error", ""))
+                    self._failed_keys.add(key)
+                    r = (getattr(self, "_rec", {}) or {}).get(key)
+                    if r is not None:
+                        r["状态"] = "失败"
+                        r["说明"] = ev.get("error", "")
             if t == "sheet_error":
                 self._append_log("失败：" + ev.get("error", ""))
             else:
@@ -1547,7 +2317,16 @@ class MainWindow(QMainWindow):
             self.status_label.setText("正在发送 · 已发送 %d/%d" % (
                 getattr(self, "_printed", 0), getattr(self, "_total_print", 0)))
         elif t == "file_error":
-            self._append_log("文件打不开：%s —— %s" % (ev["file"], ev["error"]))
+            self._append_log("文件打不开：%s —— %s" % (ev.get("file", ""), ev.get("error", "")))
+            for k in list(getattr(self, "print_seq_keys", {}).values()):
+                if k[0] == ev.get("fid") or (ev.get("file") and self._rec.get(k, {}).get("文件") == ev.get("file")):
+                    if self.print_state.get(k, ("", ""))[0] == "待打印":
+                        self._set_status(k, "失败", ev.get("error", ""))
+                        self._failed_keys.add(k)
+                        r = self._rec.get(k)
+                        if r is not None:
+                            r["状态"] = "失败"
+                            r["说明"] = ev.get("error", "")
         elif t == "fatal":
             self._append_log("中断：" + ev.get("error", ""))
         elif t == "done":
@@ -1567,6 +2346,132 @@ class MainWindow(QMainWindow):
                 self.status_label.setText("已中止 · 已发送 %d/%d" % (ok, total))
             else:
                 self.status_label.setText("已中断 · 已发送 %d/%d" % (ok, total))
+            for k in getattr(self, "print_seq_keys", {}).values():
+                r = (getattr(self, "_rec", {}) or {}).get(k)
+                if r is not None and r.get("状态") == "正在发送":
+                    r["状态"] = "未完成"
+            self._flush_records()
+            self._save_prefs()
+            if self._failed_keys:
+                self.retry_btn.setVisible(True)
+
+    def _sent_pages(self, it, sh, ss):
+        """送进打印机的页面张数（按跳过页 / 逐页份数折算）"""
+        try:
+            if not ss or ss.get("pages") is None:
+                return ""
+            total = int(ss["pages"])
+            base = max(1, int(sh.get("copies", 1)))
+            if it.get("kind") in ("word", "pdf"):
+                blanks = set(int(x) for x in (it.get("blank_pages") or ()))
+                per = it.get("page_copies") or {}
+                n = 0
+                for pg in range(1, total + 1):
+                    if pg in blanks:
+                        continue
+                    n += int(per.get(pg, base))
+                return n
+            return total * base
+        except Exception:
+            return ""
+
+    # ---------- 打印记录 CSV
+    REC_COLS = ["时间", "文件", "内容", "份数", "页数", "方向", "双面", "拼版", "状态", "说明", "打印机"]
+
+    def _flush_records(self):
+        rec = getattr(self, "_rec", None)
+        if not rec:
+            return
+        path = _records_path()
+        new = not os.path.exists(path)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                if new:
+                    w.writerow(self.REC_COLS)
+                for k in getattr(self, "_rec_order", []):
+                    r = rec.get(k)
+                    if r is not None:
+                        w.writerow([r.get(c, "") for c in self.REC_COLS])
+        except Exception:
+            pass
+
+    def _open_records(self):
+        path = _records_path()
+        if not os.path.exists(path):
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                    csv.writer(fh).writerow(self.REC_COLS)
+            except Exception:
+                pass
+        try:
+            os.startfile(path)
+        except Exception:
+            try:
+                os.startfile(os.path.dirname(path))
+            except Exception:
+                pass
+
+    # ---------- 排序 / 合并导出 / 关于
+    def _sort_by_name(self):
+        if not self.files:
+            return
+        self.files.sort(key=lambda f: _natural_key(f.get("name") or os.path.basename(f["path"])))
+        self._refresh_file_list()
+        self._rebuild_table()
+        self.status_label.setText("已按文件名排序")
+
+    def _merge_export_pdf(self):
+        if self.merge_worker is not None and self.merge_worker.isRunning():
+            self.status_label.setText("正在合并导出，请稍候…")
+            return
+        items = self._build_items()
+        sources = []
+        for it in items:
+            for sh in it["sheets"]:
+                sources.append({
+                    "kind": it["kind"],
+                    "path": it["path"],
+                    "sheet": sh["name"],
+                    "orient": sh.get("orientation", "keep"),
+                    "name": "%s · %s" % (it.get("name") or os.path.basename(it["path"]), sh["name"]),
+                })
+        if not sources:
+            self.status_label.setText("还没有勾选任何要合并的内容")
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "合并导出为 PDF", "合并导出.pdf", "PDF 文件 (*.pdf)")
+        if not out:
+            return
+        if not out.lower().endswith(".pdf"):
+            out += ".pdf"
+        self.status_label.setText("正在合并导出 %d 项…" % len(sources))
+        self.foot_log.setEnabled(False)
+        self.merge_worker = MergeWorker(sources, out)
+        self.merge_worker.progress.connect(lambda msg: self.status_label.setText(msg))
+        self.merge_worker.done.connect(lambda pth, total: self._on_merge_done(pth, total))
+        self.merge_worker.failed.connect(lambda msg: self._on_merge_failed(msg))
+        self.merge_worker.start()
+
+    def _on_merge_done(self, path, total):
+        self.foot_log.setEnabled(True)
+        self.status_label.setText("合并导出完成：共 %d 页 → %s" % (total, path))
+        self._append_log("合并导出 PDF：%s（%d 页）" % (path, total))
+        try:
+            os.startfile(os.path.dirname(path))
+        except Exception:
+            pass
+
+    def _on_merge_failed(self, msg):
+        self.foot_log.setEnabled(True)
+        self.status_label.setText("合并导出失败：%s" % msg)
+        self._append_log("合并导出失败：%s" % msg)
+
+    def _show_about(self):
+        dlg = AboutDialog(self)
+        dlg.move(self.geometry().center() - dlg.rect().center())
+        dlg.exec()
 
     def _append_log(self, msg):
         self.log.append("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
