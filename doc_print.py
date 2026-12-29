@@ -19,6 +19,10 @@ WD_ORIENT_LANDSCAPE = 1
 WD_STAT_PAGES = 2
 
 PDF_RENDER_DPI = 200
+PDF_RENDER_DPI_MAX = 300   # 渲染上限，兼顾清晰度和内存
+BLIT_BAND_PX = 512         # 每次送去打印机的条带高度（像素）
+# 调试用：设了环境变量就把每页实际送去打印的图存下来（排查打印异常用）
+_DUMP_DIR = os.environ.get("BATCHPRINT_DUMP_DIR") or ""
 
 
 # ------------------------------------------------------------------ Word
@@ -474,6 +478,61 @@ def _make_dc(printer_name, landscape):
     return win32ui.CreateDCFromHandle(hdc)
 
 
+def _raw_blit(hdc, img, x, y, band=BLIT_BAND_PX):
+    """把一张「已经是最终尺寸」的图按横向条带 1:1 贴到打印机 DC 上。
+
+    为什么要分条：以前是整页一次性 ImageWin.Dib.draw 给驱动，
+    A4 横版在 600dpi 设备上要贴 6800×4760（约 96MB）的单张位图，
+    驱动要在内部把它缩放并分带缓冲，HP 这类主机型驱动扛不住就会出现
+    整页斜纹/点阵噪点、内容被吞。改成自行缩放 + 512 像素一条贴上去，
+    驱动只做 1:1 拷贝，画质和内容都稳定。
+    """
+    from PIL import ImageWin, Image
+    w, h = img.size
+    top = 0
+    while top < h:
+        bottom = min(h, top + band)
+        piece = img.crop((0, top, w, bottom))
+        if piece.mode != "RGB":
+            piece = piece.convert("RGB")
+        ImageWin.Dib(piece).draw(hdc, (x, y + top, x + w, y + bottom))
+        top = bottom
+
+
+def _blit_fit(dc, img, box_w, box_h, dpi_hint=None):
+    """把图等比缩放居中贴进 box_w×box_h（设备像素），分条 1:1 绘制。
+
+    缩放由 Python 侧按设备像素算准，驱动不再负责放大/缩小。
+    """
+    from PIL import Image
+    hdc = dc.GetHandleOutput()
+    iw, ih = img.size
+    if iw <= 0 or ih <= 0:
+        return
+    scale = min(box_w / float(iw), box_h / float(ih))
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    x = (box_w - nw) // 2
+    y = (box_h - nh) // 2
+    band = BLIT_BAND_PX
+    top = 0
+    while top < nh:
+        bottom = min(nh, top + band)
+        # 目标条带 → 源图对应的浮点区间（多取 1 像素，避免接缝）
+        st = int(top / scale) if scale else 0
+        sb = int(bottom / scale + 0.999999)
+        st = max(0, min(ih - 1, st))
+        sb = max(st + 1, min(ih, sb))
+        piece = img.crop((0, st, iw, sb))
+        if (nw, bottom - top) != piece.size:
+            piece = piece.resize((nw, bottom - top), Image.LANCZOS)
+        if piece.mode != "RGB":
+            piece = piece.convert("RGB")
+        from PIL import ImageWin
+        ImageWin.Dib(piece).draw(hdc, (x, y + top, x + nw, y + bottom))
+        top = bottom
+
+
 def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_pages=None,
               page_copies=None):
     """打印 PDF；orient: keep / landscape / portrait / fitwidth；返回说明文字
@@ -483,7 +542,7 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
     没写到的页按 copies 打。实现上按「轮次」提交：第 1 轮打所有页，第 2 轮只打
     要 2 份的那几页……这样每页张数对得上，也不会把整份文件重复打。
     """
-    from PIL import ImageWin
+    from PIL import ImageWin, Image
     import win32con
 
     base = max(1, int(copies))
@@ -527,38 +586,59 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
             try:
                 pw = dc.GetDeviceCaps(win32con.HORZRES)
                 ph = dc.GetDeviceCaps(win32con.VERTRES)
+                # 设备实际方向校验：DEVMODE 万一没生效（部分驱动会忽略），
+                # 按真实方向补救，避免把图贴到错误的纸张上
+                try:
+                    real_land = dc.GetDeviceCaps(10) == 2  # DMORIENTATION
+                except Exception:
+                    real_land = landscape
+                if real_land != landscape and pw and ph:
+                    landscape = real_land
+                try:
+                    dc.SetStretchBltMode(win32con.COLORONCOLOR)
+                except Exception:
+                    pass
+                dpi_use = min(PDF_RENDER_DPI_MAX, max(PDF_RENDER_DPI,
+                                                     dc.GetDeviceCaps(win32con.LOGPIXELSY)))
                 dc.StartDoc("批量打印 - %s" % os.path.basename(path))
                 try:
                     for i in this_round:
-                        img = doc.render(i, dpi)
+                        img = doc.render(i, dpi_use)
                         pw_pt, ph_pt = doc.page_size(i)
                         page_landscape = pw_pt > ph_pt
                         if page_landscape != landscape:
                             img = img.rotate(90, expand=True)
+                        if img.mode != "RGB":
+                            img = img.convert("RGB")
                         if orient == "fitwidth":
+                            # 适应一页宽：按页宽缩放定比例，再按页高切片续页
                             scale = pw / float(img.width)
-                            nw = pw
-                            nh = max(1, int(img.height * scale))
-                            img = img.resize((nw, nh), Image.LANCZOS)
-                            slices = (nh + ph - 1) // ph
+                            total_h = max(1, int(round(img.height * scale)))
+                            slices = (total_h + ph - 1) // ph
                             for s in range(slices):
                                 top = s * ph
-                                bottom = min(nh, top + ph)
-                                piece = img.crop((0, top, nw, bottom))
+                                band_h = min(ph, total_h - top)
+                                if band_h <= 0:
+                                    break
+                                st = int(top / scale)
+                                sb = int((top + band_h) / scale + 0.999999)
+                                st = max(0, min(img.height - 1, st))
+                                sb = max(st + 1, min(img.height, sb))
+                                piece = img.crop((0, st, img.width, sb))
+                                piece = piece.resize((pw, band_h), Image.LANCZOS)
                                 dc.StartPage()
-                                ImageWin.Dib(piece).draw(
-                                    dc.GetHandleOutput(), (0, 0, nw, bottom - top))
+                                _raw_blit(dc.GetHandleOutput(), piece, 0, 0)
                                 dc.EndPage()
                         else:
-                            scale = min(pw / float(img.width), ph / float(img.height))
-                            nw = max(1, int(img.width * scale))
-                            nh = max(1, int(img.height * scale))
-                            x = (pw - nw) // 2
-                            y = (ph - nh) // 2
                             dc.StartPage()
-                            ImageWin.Dib(img).draw(
-                                dc.GetHandleOutput(), (x, y, x + nw, y + nh))
+                            _blit_fit(dc, img, pw, ph)
                             dc.EndPage()
+                        if _DUMP_DIR:
+                            try:
+                                img.save(os.path.join(_DUMP_DIR, "%s_p%02d.png" % (
+                                    os.path.splitext(os.path.basename(path))[0], i + 1)))
+                            except Exception:
+                                pass
                 finally:
                     dc.EndDoc()
             finally:
