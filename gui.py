@@ -29,7 +29,7 @@ import doc_print
 import wps_print
 
 APP_NAME = "批量打印"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 APP_AUTHOR = "Ima"
 APP_LICENSE = "免费使用 · 禁止商用"
 APP_REPO = "https://github.com/dute734/batch-print"
@@ -563,6 +563,10 @@ class PageCopiesDialog(QDialog):
             b_all.setObjectName("ghost")
             b_all.clicked.connect(lambda: [c.setChecked(True) for c in self.checks.values()])
             foot.addWidget(b_all)
+            b_inv = QPushButton("反选")
+            b_inv.setObjectName("ghost")
+            b_inv.clicked.connect(lambda: [c.setChecked(not c.isChecked()) for c in self.checks.values()])
+            foot.addWidget(b_inv)
         foot.addStretch(1)
         ok = QPushButton("确定")
         ok.setObjectName("primary")
