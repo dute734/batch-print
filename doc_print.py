@@ -204,21 +204,76 @@ def _pages_range_text(pages, blanks, total):
 
 
 def inspect_word(session, path):
-    """Word 文档没有工作表概念，整篇作为一条内容"""
+    """Word 文档没有工作表概念，整篇作为一条内容
+
+    性能：WPS 文字逐段落读 Range.Information 找空白页 + ComputeStatistics 重排，
+    一篇 50~100 页的文档要 20~90 秒并吃满一个核。
+    改成：导出一次临时 PDF（本来就是打印要走的通道）→ 用 pdfium 数页数、
+    按 24dpi 渲染判断空白页，通常 1~5 秒搞定；导出失败才退回老的 COM 方式。
+    """
+    import tempfile
     data = {"path": path, "name": os.path.basename(path), "sheets": [], "error": None,
             "blank_pages": []}
     doc = None
+    tmp = None
     try:
+        doc = session.open(path)
+        try:
+            orient = int(doc.PageSetup.Orientation)
+        except Exception:
+            orient = WD_ORIENT_PORTRAIT
+
+        # ---- 快速通道：导出临时 PDF，再用 pdfium 读页数与空白页
+        fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bp_iw_")
+        os.close(fd)
+        exported = False
+        try:
+            try:
+                doc.ExportAsFixedFormat(tmp, 17)
+                exported = True
+            except Exception:
+                try:
+                    doc.SaveAs2(tmp, 17)
+                    exported = True
+                except Exception:
+                    exported = False
+        finally:
+            try:
+                doc.Close(0)
+            except Exception:
+                pass
+            doc = None
+
+        if exported and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            info = inspect_pdf(tmp)
+            page_count = info["sheets"][0]["pages"] if info.get("sheets") else 0
+            if not info.get("error") and page_count:
+                blanks = info.get("blank_pages") or []
+                data["blank_pages"] = blanks
+                note = "Word 文档按整篇打印"
+                if blanks:
+                    note = "共 %d 页，第 %s 页是空白页（自动跳过）" % (
+                        page_count, "、".join(str(p) for p in blanks))
+                data["sheets"].append({
+                    "index": 1,
+                    "name": "整篇文档",
+                    "visible": "文档",
+                    "orientation": "横向" if orient == WD_ORIENT_LANDSCAPE else "纵向",
+                    "pages": page_count,
+                    "print_area": "",
+                    "rows": None,
+                    "cols": None,
+                    "note": note,
+                })
+                return data
+
+        # ---- 兜底：老的 COM 逐段方式（导出失败时才会走到这里）
         doc = session.open(path)
         pages = None
         try:
             pages = int(doc.ComputeStatistics(WD_STAT_PAGES))
         except Exception:
             pages = None
-        try:
-            orient = int(doc.PageSetup.Orientation)
-        except Exception:
-            orient = WD_ORIENT_PORTRAIT
         blanks = _word_blank_pages(doc, pages) if pages else []
         data["blank_pages"] = blanks
         note = "Word 文档按整篇打印"
@@ -242,6 +297,11 @@ def inspect_word(session, path):
         if doc is not None:
             try:
                 doc.Close(0)
+            except Exception:
+                pass
+        if tmp:
+            try:
+                os.remove(tmp)
             except Exception:
                 pass
     return data

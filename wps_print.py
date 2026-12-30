@@ -346,7 +346,11 @@ def _visible_label(val):
 
 
 def inspect_workbook(session, path):
-    """读取一个 Excel 文件的工作表清单"""
+    """读取一个 Excel 文件的工作表清单
+
+    性能：先看 UsedRange / CountA(UsedRange) 判空白（不再对整张 ws.Cells 做 CountA），
+    空白表直接跳过 PageSetup.Pages.Count 这类重排操作。
+    """
     data = {
         "path": path,
         "name": os.path.basename(path),
@@ -362,40 +366,48 @@ def inspect_workbook(session, path):
             ws = wb.Worksheets(i)
             item = {"index": i, "name": str(ws.Name), "visible": "可见",
                     "orientation": "纵向", "pages": None, "print_area": "",
-                    "rows": None, "cols": None, "note": ""}
+                    "rows": None, "cols": None, "note": "", "blank": False}
             try:
                 item["visible"] = _visible_label(ws.Visible)
             except Exception:
                 pass
-            try:
-                ps = ws.PageSetup
-                item["orientation"] = ORIENT_NAME.get(int(ps.Orientation), "纵向")
-                item["print_area"] = str(ps.PrintArea or "")
-                try:
-                    item["pages"] = int(ps.Pages.Count)
-                except Exception:
-                    item["pages"] = None
-            except Exception as e:  # noqa: BLE001
-                item["note"] = "读取页面设置失败：%s" % e
+            # 空白表判定：先用 UsedRange 的尺寸与内容个数判断（比对整张 sheet CountA 便宜得多）
+            used = None
             try:
                 used = ws.UsedRange
                 item["rows"] = int(used.Rows.Count)
                 item["cols"] = int(used.Columns.Count)
             except Exception:
-                pass
-            # 空白表判定：整张表没有任何非空单元格（CountA 为 0）
+                used = None
+            blank = False
             try:
-                cnt = int(wb.Application.WorksheetFunction.CountA(ws.Cells))
-                item["blank"] = (cnt == 0)
+                if used is not None and item["rows"] == 1 and item["cols"] == 1:
+                    v = used.Cells(1, 1).Value
+                    blank = (v is None or (isinstance(v, str) and v.strip() == ""))
+                elif used is not None:
+                    try:
+                        blank = (int(wb.Application.WorksheetFunction.CountA(used)) == 0)
+                    except Exception:
+                        blank = False
+                else:
+                    blank = (int(wb.Application.WorksheetFunction.CountA(ws.Cells)) == 0)
             except Exception:
-                try:
-                    used = ws.UsedRange
-                    item["blank"] = bool(
-                        int(used.Rows.Count) <= 1 and int(used.Columns.Count) <= 1
-                        and used.Cells(1, 1).Value in (None, ""))
-                except Exception:
-                    item["blank"] = False
-            if item.get("blank"):
+                blank = False
+            item["blank"] = blank
+            try:
+                ps = ws.PageSetup
+                item["orientation"] = ORIENT_NAME.get(int(ps.Orientation), "纵向")
+                item["print_area"] = str(ps.PrintArea or "")
+                if blank:
+                    item["pages"] = 0
+                else:
+                    try:
+                        item["pages"] = int(ps.Pages.Count)
+                    except Exception:
+                        item["pages"] = None
+            except Exception as e:  # noqa: BLE001
+                item["note"] = "读取页面设置失败：%s" % e
+            if blank:
                 item["note"] = "空白表（没有任何内容），默认不打印"
             if item["visible"] != "可见":
                 item["note"] = (item["note"] + " " if item["note"] else "") + "该表已隐藏，打印前会自动临时显示"

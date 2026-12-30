@@ -29,7 +29,7 @@ import doc_print
 import wps_print
 
 APP_NAME = "批量打印"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_AUTHOR = "Ima"
 APP_LICENSE = "免费使用 · 禁止商用"
 APP_REPO = "https://github.com/dute734/batch-print"
@@ -1715,6 +1715,13 @@ class InspectWorker(QThread):
         self.pairs = pairs  # [(fid, path, kind)]
 
     def run(self):
+        # 读取放低优先级，避免边读边卡住界面和抢 CPU
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadPriority(
+                ctypes.windll.kernel32.GetCurrentThread(), -1)   # THREAD_PRIORITY_BELOW_NORMAL
+        except Exception:
+            pass
         session = None
         writer = None
         try:
@@ -1730,6 +1737,11 @@ class InspectWorker(QThread):
                 else:
                     data = doc_print.inspect_pdf(path)
                 self.fileReady.emit({"id": fid, "data": data})
+                try:
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
         except Exception as e:  # noqa: BLE001
             self.error.emit(str(e))
         finally:
@@ -2396,9 +2408,21 @@ class MainWindow(QMainWindow):
             if rec is None:
                 continue
             self._inspect_queue.append((fid, rec["path"], rec["kind"]))
-        self.status_label.setText("正在读取文件内容…%d 个待读" % len(self._inspect_queue))
+        running = getattr(self, "inspect_worker", None)
+        newly = len(ids)
+        if running is not None and running.isRunning():
+            self._insp_total = getattr(self, "_insp_total", 0) + newly
+        else:
+            self._insp_total = len(self._inspect_queue)
+            self._insp_done = 0
+        self._update_inspect_status()
         self.print_btn.setEnabled(False)
         self._pump_inspect()
+
+    def _update_inspect_status(self):
+        total = getattr(self, "_insp_total", 0)
+        done = getattr(self, "_insp_done", 0)
+        self.status_label.setText("正在读取文件内容… %d/%d" % (done, total))
 
     def _pump_inspect(self):
         """同一时刻只跑一个读取线程，一批最多 12 个文件，读完自动接下一批。
@@ -2428,6 +2452,8 @@ class MainWindow(QMainWindow):
         rec["chart_sheets"] = data.get("chart_sheets", 0)
         rec["blank_pages"] = data.get("blank_pages") or []
         rec["inspected"] = True
+        self._insp_done = getattr(self, "_insp_done", 0) + 1
+        self._update_inspect_status()
         self._refresh_file_list()
         self._schedule_rebuild()
 
@@ -2447,9 +2473,11 @@ class MainWindow(QMainWindow):
     def _on_inspect_finished(self):
         self._flush_rebuild()
         if getattr(self, "_inspect_queue", None):
-            self.status_label.setText("正在读取文件内容…还剩 %d 个" % len(self._inspect_queue))
+            self._update_inspect_status()
             self._pump_inspect()
             return
+        self._insp_total = 0
+        self._insp_done = 0
         self.status_label.setText("就绪")
         self.print_btn.setEnabled(True)
 
