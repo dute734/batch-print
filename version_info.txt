@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Ima'),
             StringStruct('FileDescription', '批量打印 - Excel/Word/PDF 批量打印工具'),
-            StringStruct('FileVersion', '1.2.4'),
+            StringStruct('FileVersion', '1.2.7'),
             StringStruct('InternalName', 'BatchPrint'),
             StringStruct('LegalCopyright', 'Copyright (c) 2026 Ima. 免费使用，禁止商用。'),
             StringStruct('OriginalFilename', '批量打印.exe'),
             StringStruct('ProductName', '批量打印'),
-            StringStruct('ProductVersion', '1.2.4'),
+            StringStruct('ProductVersion', '1.2.7'),
             StringStruct('Comments', '许可：免费使用 · 禁止商用。按现状提供，不承担使用后果。')
           ]
         )

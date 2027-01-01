@@ -309,21 +309,21 @@ def inspect_word(session, path):
 
 def print_word(session, path, copies, orient, blank_pages=None, printer_name=None,
                page_copies=None, duplex=None, nup=1):
-    """打印整篇 Word；返回说明文字
+    """打印整篇 Word；返回说明文字。
 
-    注意：WPS 文字的 PrintOut(Copies=n) 参数不可靠（实测只出 1 份），
-    所以这里统一按「每次 1 份、循环 n 次」提交，和表格的份数处理保持一致。
-    blank_pages 里的页码不打印：WPS 文字实测不认 PageRanges / From-To，
-    所以有空白页时先导出成临时 PDF，再按 PDF 的页面逐页送打印机（真跳页）。
-    page_copies 是分页份数（如 {1: 2}），有它就一律走 PDF 通道，否则打不出差异。
-    duplex / nup 见 print_pdf。
+    默认和 WPS 里点「打印」完全一样：由 WPS 文字自己排版、自己送打印机，
+    页边距/字体清晰度原汁原味，不再导出 PDF 再转成图片贴图。
+    只有用到逐页控制能力时才走「导出临时 PDF → 逐页贴图」通道：
+      - 分页份数（某页单独打几份/不打）；
+      - 多页合一（nup > 1）；
+      - 指定双面（simplex / long / short）。
+    （WPS 的 PrintOut 不认页码范围，所以直打模式下末尾空白页不会被跳过。）
     """
     import time
     from wps_print import hide_print_dialogs
 
     n = max(1, int(copies))
-    doc = None
-    blanks = list(blank_pages or [])
+    nup = int(nup or 1)
     per = {}
     for k, v in (page_copies or {}).items():
         try:
@@ -331,25 +331,21 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
         except Exception:
             pass
     custom = any(v != n for v in per.values())
-    total = 0
+    blanks = list(blank_pages or [])
+    use_raster = bool(custom or nup > 1 or duplex in (1, 2, 3))
+
+    doc = None
     try:
         doc = session.open(path)
-        if int(nup or 1) > 1:
+        if nup > 1:
             pass           # 拼版不改页面方向，由 print_pdf 决定横向纸张
         elif orient == "landscape":
             doc.PageSetup.Orientation = WD_ORIENT_LANDSCAPE
         elif orient == "portrait":
             doc.PageSetup.Orientation = WD_ORIENT_PORTRAIT
-        try:
-            total = int(doc.ComputeStatistics(WD_STAT_PAGES))
-        except Exception:
-            total = 0
-        if printer_name and total:
-            # 统一走「导出 PDF → 逐页渲染 → 分条带 1:1 贴图」：
-            # 1) WPS 文字直接 PrintOut 在横版页面上会偶发整页噪点（主机型驱动扛不住
-            #    WPS 送来的一整张放大的横版页面）；
-            # 2) 也顺带解决空白页不认 PageRanges、分页份数不一致的问题。
-            # 导出失败（极少）才退回 WPS 直接打印。
+
+        if use_raster and printer_name:
+            # 逐页控制：导出临时 PDF，走贴图通道（现在只给分页份数/拼版/双面用）
             import tempfile
             fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bp_w_")
             os.close(fd)
@@ -379,29 +375,21 @@ def print_word(session, path, copies, orient, blank_pages=None, printer_name=Non
                     pass
             if doc is None:
                 doc = session.open(path)
-        page_ranges = _pages_range_text(None, blanks, total) if (blanks and total) else ""
+
+        # ---- 直接打印：完全交给 WPS，和手动在 WPS 里打印一致
         kwargs = {"Background": False}
         if orient == "fitwidth":
             kwargs["PrintZoomColumn"] = 1
             kwargs["PrintZoomRow"] = 99
-        if page_ranges:
-            kwargs["PageRanges"] = page_ranges
-        for _ in range(n):
+        for i in range(n):
             hide_print_dialogs()
-            try:
-                doc.PrintOut(**kwargs)
-            except Exception:
-                # 个别版本不认 PageRanges，退回整篇打印，别把任务弄丢
-                kwargs.pop("PageRanges", None)
-                doc.PrintOut(**kwargs)
+            doc.PrintOut(**kwargs)
             hide_print_dialogs()
-            if n > 1:
+            if i < n - 1:
                 time.sleep(1.0)
-        note = "已发送 %d 份" % n
+        note = "已发送 %d 份（WPS 直接打印）" % n
         if orient == "fitwidth":
             note += "（按一页宽缩放）"
-        if blanks:
-            note += "（跳过 %d 页空白：%s）" % (len(blanks), "、".join(str(p) for p in blanks))
         return note
     finally:
         if doc is not None:
@@ -635,15 +623,16 @@ def _blit_fit(dc, img, box_w, box_h, dpi_hint=None):
         top = bottom
 
 
-def _blit_exact_page(dc, img, pw_pt, ph_pt):
-    """把整页图按「真实物理尺寸」贴到纸面的正确位置，不缩放、不居中。
+def _blit_exact_page(dc, img, pw_pt, ph_pt, x_cal=None, y_cal=None):
+    """把整页图按「真实物理尺寸」贴到纸面的正确位置（默认不缩放、不居中）。
 
-    以前是把整页拉伸铺满打印机可打印区域（HORZRES×VERTRES）：打印机的可打印
-    区域比纸张小一圈（有硬件不可打印边距），页面图被整体放大几个百分点再平移，
-    文档里调好的页边距印出来就变窄/错位。这里按 dpi 把页面的 pt 尺寸换算成
-    设备像素，并把打印原点偏移（PHYSICALOFFSETX/Y）反过来补偿，让纸面左上角
-    和页面左上角对齐；落在硬件不可打印区域的部分由驱动裁掉（和 Word 直接打印
-    一样）。
+    按 dpi 把页面的 pt 尺寸换算成设备像素，并用 PHYSICALOFFSETX/Y 补偿打印
+    原点偏移，让纸面左上角和页面左上角对齐；落在硬件不可打印区域的部分由
+    驱动裁掉（和 Word 直接打印一样）。
+
+    x_cal / y_cal: (a, b) —— 该方向实测校准，把「纸面 mm」映射为
+    a * (设备坐标 mm + 驱动偏移) + b。默认 (1.0, 0.0)。部分驱动（如 HP P1100
+    横版）上报的偏移/比例和实际走纸有 1~2mm 出入，用单页实测值校正。
     """
     from PIL import Image, ImageWin
     hdc = dc.GetHandleOutput()
@@ -655,29 +644,35 @@ def _blit_exact_page(dc, img, pw_pt, ph_pt):
     ph = dc.GetDeviceCaps(10)                 # VERTRES
     if not (pw and ph):
         return
-    tw = pw_pt / 72.0 * dpi_x                 # 页面在设备像素里的真实宽
-    th = ph_pt / 72.0 * dpi_y
+    ax, bx = x_cal or (1.0, 0.0)
+    ay, by = y_cal or (1.0, 0.0)
+    page_w_mm = pw_pt / 72.0 * 25.4
+    page_h_mm = ph_pt / 72.0 * 25.4
     iw, ih = img.size
-    if iw <= 0 or ih <= 0 or tw <= 0 or th <= 0:
+    if iw <= 0 or ih <= 0 or page_w_mm <= 0 or page_h_mm <= 0:
         return
     if img.mode != "RGB":
         img = img.convert("RGB")
+    mm_at = lambda dpx, dpy: (ax * (dpx + off_x) * 25.4 / dpi_x + bx,
+                              ay * (dpy + off_y) * 25.4 / dpi_y + by)
+    x0_mm, _ = mm_at(0, 0)
+    x1_mm, _ = mm_at(pw, 0)
+    sl = int(x0_mm / page_w_mm * iw)
+    sr = int(x1_mm / page_w_mm * iw + 0.999999)
     band = BLIT_BAND_PX
     top = 0
     while top < ph:
         bottom = min(ph, top + band)
         bh = bottom - top
-        # 设备像素 [off, off+...) 对应页面图里的像素范围
-        st = int((top + off_y) / th * ih)
-        sb = int(((bottom + off_y) / th) * ih + 0.999999)
-        sl = int(off_x / tw * iw)
-        sr = int(((off_x + pw) / tw) * iw + 0.999999)
+        _, yt_mm = mm_at(0, top)
+        _, yb_mm = mm_at(0, bottom)
+        st = int(yt_mm / page_h_mm * ih)
+        sb = int(yb_mm / page_h_mm * ih + 0.999999)
         piece = Image.new("RGB", (pw, bh), "white")
         st_c, sb_c = max(0, st), min(ih, sb)
         sl_c, sr_c = max(0, sl), min(iw, sr)
-        if sb_c > st_c and sr_c > sl_c:
+        if sb_c > st_c and sr_c > sl_c and sr > sl and sb > st:
             part = img.crop((sl_c, st_c, sr_c, sb_c))
-            # 贴到整条白底的正确偏移处
             dest_x = int(round((sl_c - sl) * pw / float(sr - sl)))
             dest_w = max(1, int(round((sr_c - sl_c) * pw / float(sr - sl))))
             dest_y = int(round((st_c - st) * bh / float(sb - st)))
@@ -772,13 +767,32 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
             if not this_round:
                 continue
             dc = _make_dc(printer_name, landscape, duplex)
+            # 实测校准（HP LaserJet Pro P1100 单页试打量的）：纸张 297mm 长边方向
+            # 实际被拉长约 0.58%（源边对齐时远端会多出 1.5mm，竖版表现为下边距
+            # 1.85cm、横版表现为左边距 1.85cm），210mm 短边方向准确。
+            # 竖版：y 轴从顶边对齐拉长；横版：x 轴从右边对齐拉长。
+            x_cal, y_cal = (1.0, 0.0), (1.0, 0.0)
+            if printer_name and "P1100" in printer_name:
+                _a = 1.00584
+                try:
+                    if landscape:
+                        _l = dc.GetDeviceCaps(win32con.PHYSICALWIDTH) * 25.4 / (
+                            dc.GetDeviceCaps(88) or 600)
+                        x_cal = (_a, (1.0 - _a) * _l)
+                    else:
+                        y_cal = (_a, 0.0)
+                except Exception:
+                    x_cal, y_cal = (1.0, 0.0), (1.0, 0.0)
             try:
                 pw = dc.GetDeviceCaps(win32con.HORZRES)
                 ph = dc.GetDeviceCaps(win32con.VERTRES)
                 # 设备实际方向校验：DEVMODE 万一没生效（部分驱动会忽略），
                 # 按真实方向补救，避免把图贴到错误的纸张上
                 try:
-                    real_land = dc.GetDeviceCaps(10) == 2  # DMORIENTATION
+                    # 按物理纸张宽高判断 DC 真实方向（之前用 GetDeviceCaps(10) 取到的是
+                    # VERTRES 不是方向，恒不成立，导致横版页被强制当竖版旋转）
+                    real_land = dc.GetDeviceCaps(win32con.PHYSICALWIDTH) > dc.GetDeviceCaps(
+                        win32con.PHYSICALHEIGHT)
                 except Exception:
                     real_land = landscape
                 if real_land != landscape and pw and ph:
@@ -835,7 +849,8 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
                                     dc.EndPage()
                             else:
                                 dc.StartPage()
-                                _blit_exact_page(dc, img, pw_pt, ph_pt)
+                                _blit_exact_page(dc, img, pw_pt, ph_pt,
+                                                 x_cal=x_cal, y_cal=y_cal)
                                 dc.EndPage()
                             if _DUMP_DIR:
                                 try:
