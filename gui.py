@@ -29,7 +29,7 @@ import doc_print
 import wps_print
 
 APP_NAME = "批量打印"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 APP_AUTHOR = "Ima"
 APP_LICENSE = "免费使用 · 禁止商用"
 APP_REPO = "https://github.com/dute734/batch-print"

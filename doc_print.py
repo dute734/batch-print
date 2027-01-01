@@ -635,6 +635,60 @@ def _blit_fit(dc, img, box_w, box_h, dpi_hint=None):
         top = bottom
 
 
+def _blit_exact_page(dc, img, pw_pt, ph_pt):
+    """把整页图按「真实物理尺寸」贴到纸面的正确位置，不缩放、不居中。
+
+    以前是把整页拉伸铺满打印机可打印区域（HORZRES×VERTRES）：打印机的可打印
+    区域比纸张小一圈（有硬件不可打印边距），页面图被整体放大几个百分点再平移，
+    文档里调好的页边距印出来就变窄/错位。这里按 dpi 把页面的 pt 尺寸换算成
+    设备像素，并把打印原点偏移（PHYSICALOFFSETX/Y）反过来补偿，让纸面左上角
+    和页面左上角对齐；落在硬件不可打印区域的部分由驱动裁掉（和 Word 直接打印
+    一样）。
+    """
+    from PIL import Image, ImageWin
+    hdc = dc.GetHandleOutput()
+    dpi_x = dc.GetDeviceCaps(88) or 600      # LOGPIXELSX
+    dpi_y = dc.GetDeviceCaps(90) or 600      # LOGPIXELSY
+    off_x = max(0, dc.GetDeviceCaps(112))     # PHYSICALOFFSETX
+    off_y = max(0, dc.GetDeviceCaps(113))     # PHYSICALOFFSETY
+    pw = dc.GetDeviceCaps(8)                  # HORZRES
+    ph = dc.GetDeviceCaps(10)                 # VERTRES
+    if not (pw and ph):
+        return
+    tw = pw_pt / 72.0 * dpi_x                 # 页面在设备像素里的真实宽
+    th = ph_pt / 72.0 * dpi_y
+    iw, ih = img.size
+    if iw <= 0 or ih <= 0 or tw <= 0 or th <= 0:
+        return
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    band = BLIT_BAND_PX
+    top = 0
+    while top < ph:
+        bottom = min(ph, top + band)
+        bh = bottom - top
+        # 设备像素 [off, off+...) 对应页面图里的像素范围
+        st = int((top + off_y) / th * ih)
+        sb = int(((bottom + off_y) / th) * ih + 0.999999)
+        sl = int(off_x / tw * iw)
+        sr = int(((off_x + pw) / tw) * iw + 0.999999)
+        piece = Image.new("RGB", (pw, bh), "white")
+        st_c, sb_c = max(0, st), min(ih, sb)
+        sl_c, sr_c = max(0, sl), min(iw, sr)
+        if sb_c > st_c and sr_c > sl_c:
+            part = img.crop((sl_c, st_c, sr_c, sb_c))
+            # 贴到整条白底的正确偏移处
+            dest_x = int(round((sl_c - sl) * pw / float(sr - sl)))
+            dest_w = max(1, int(round((sr_c - sl_c) * pw / float(sr - sl))))
+            dest_y = int(round((st_c - st) * bh / float(sb - st)))
+            dest_h = max(1, int(round((sb_c - st_c) * bh / float(sb - st))))
+            if (dest_w, dest_h) != part.size:
+                part = part.resize((dest_w, dest_h), Image.LANCZOS)
+            piece.paste(part, (dest_x, dest_y))
+        ImageWin.Dib(piece).draw(hdc, (0, top, pw, bottom))
+        top = bottom
+
+
 def _compose_nup(doc, chunk, dpi_use, pw, ph, nup):
     """把 nup（2 或 4）页拼到一张设备像素大小的白纸上，返回 RGB 图"""
     from PIL import Image
@@ -757,6 +811,7 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
                             page_landscape = pw_pt > ph_pt
                             if page_landscape != landscape:
                                 img = img.rotate(90, expand=True)
+                                pw_pt, ph_pt = ph_pt, pw_pt
                             if img.mode != "RGB":
                                 img = img.convert("RGB")
                             if orient == "fitwidth":
@@ -780,7 +835,7 @@ def print_pdf(path, copies, orient, printer_name, dpi=PDF_RENDER_DPI, blank_page
                                     dc.EndPage()
                             else:
                                 dc.StartPage()
-                                _blit_fit(dc, img, pw, ph)
+                                _blit_exact_page(dc, img, pw_pt, ph_pt)
                                 dc.EndPage()
                             if _DUMP_DIR:
                                 try:
