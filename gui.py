@@ -29,7 +29,7 @@ import doc_print
 import wps_print
 
 APP_NAME = "批量打印"
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 APP_AUTHOR = "Ima"
 APP_LICENSE = "免费使用 · 禁止商用"
 APP_REPO = "https://github.com/dute734/batch-print"
@@ -2636,7 +2636,8 @@ class MainWindow(QMainWindow):
                 content += "（隐藏）"
             blanks = f.get("blank_pages") or []
             per = f.get("page_copies") or {}
-            if blanks and f.get("kind") in ("word", "pdf"):
+            word_direct = self._word_is_direct(f, st)
+            if blanks and f.get("kind") in ("word", "pdf") and not word_direct:
                 content += "（跳过 %d 页空白）" % len(blanks)
             content_item = QTableWidgetItem(content)
             content_item.setToolTip(s.get("note") or "")
@@ -2651,7 +2652,7 @@ class MainWindow(QMainWindow):
                                for p in range(1, int(s["pages"]) + 1) if p not in blankset)
                     pages = "%d→%d" % (s["pages"], sent)
                     pages_tip = "共 %d 页，按分页份数实际送 %d 个页面" % (s["pages"], sent)
-                elif blanks:
+                elif blanks and not word_direct:
                     real = max(0, int(pages) - len(blankset))
                     pages = "%d→%d" % (pages, real)
             pages = "—" if pages is None else str(pages)
@@ -2811,6 +2812,20 @@ class MainWindow(QMainWindow):
     def _page_copies_of(self, f):
         return f.get("page_copies") or {}
 
+    @staticmethod
+    def _word_is_direct(f, st):
+        """Word 这一条是否走 WPS 直接打印（不跳空白页、不转 PDF）。"""
+        if f.get("kind") != "word":
+            return False
+        if f.get("page_copies"):
+            return False
+        try:
+            if int(st.get("nup") or 1) > 1:
+                return False
+        except Exception:
+            pass
+        return (st.get("duplex") or "default") == "default"
+
     def _toggle_all(self, on):
         for fid, sheets in self.settings.items():
             for st in sheets.values():
@@ -2834,7 +2849,8 @@ class MainWindow(QMainWindow):
                 base = max(1, int(st.get("copies", 1)))
                 copies += base
                 total_pages = int(s["pages"] or 0)
-                if kind in ("word", "pdf") and total_pages > 0:
+                if kind in ("word", "pdf") and total_pages > 0 and not (
+                        kind == "word" and self._word_is_direct(f, st)):
                     sent = 0
                     for p in range(1, total_pages + 1):
                         if p in blanks:
